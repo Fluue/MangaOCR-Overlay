@@ -1,0 +1,32 @@
+# Python environments (recreated by setup-cpu.bat / setup-rocm-windows.ps1)
+.venv/
+.venv-cuda/
+.venv-rocm/
+.python312/
+
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Downloaded model weights
+*.pt
+*.onnx
+models/
+
+# Editor / OS cruft
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local scratch / test images
+*.png
+*.jpg
+*.jpeg
+*.gif
+
+# Ship the curated screenshots used by README.md
+!docs/**/*.png
+!docs/**/*.jpg
+!docs/**/*.gif

@@ -1,0 +1,53 @@
+MangaOCR Overlay for Yomitan — third-party notices
+==================================================
+
+This project (the Python OCR server, the batching layer, and the two
+Tampermonkey userscripts) is original work released under the MIT License
+(see LICENSE), WITH ONE ATTRIBUTED EXCEPTION described below.
+
+-------------------------------------------------------------------------------
+1. Descramble algorithm — derived work (Apache License 2.0)
+-------------------------------------------------------------------------------
+The mangafire.to tile-descramble algorithm implemented in:
+    - descramble.py
+    - MangaFireOCR.user.js  (the in-canvas descramble)
+
+is DERIVED from the Tachiyomi/Mihon MangaFire extension:
+    keiyoushi/extensions-source
+    (files: src/.../MangaFire.kt and ImageInterceptor.kt)
+    https://github.com/keiyoushi/extensions-source
+    Licensed under the Apache License, Version 2.0.
+
+The Apache-2.0 license is permissive and compatible with this project's MIT
+license. This NOTICE is included to satisfy its attribution requirement.
+A copy of the Apache-2.0 license text is available at:
+    https://www.apache.org/licenses/LICENSE-2.0
+
+-------------------------------------------------------------------------------
+2. Runtime dependencies — NOT bundled, installed separately
+-------------------------------------------------------------------------------
+The following are NOT included in this repository. They are installed by the
+setup scripts (pip) or downloaded automatically on first run, and each remains
+under its own license held by its respective authors:
+
+    - mokuro            https://github.com/kha-white/mokuro
+                        (trained text-block detector + line splitting)
+    - manga-ocr         https://github.com/kha-white/manga-ocr
+                        (Japanese manga text recognition model)
+    - comic-text-detector weights
+                        from manga-image-translator
+                        https://github.com/zyddnys/manga-image-translator
+                        (downloaded automatically on first server run)
+    - Flask, Flask-CORS, Pillow, OpenCV, NumPy, PyTorch/torchvision
+                        (standard PyPI / AMD-ROCm packages)
+
+Because these are fetched by the installer rather than bundled, their licenses
+do not apply to the source in this repository. Refer to each project for its
+own license terms.
+
+-------------------------------------------------------------------------------
+3. Yomitan
+-------------------------------------------------------------------------------
+This project produces text overlays intended to be read by Yomitan, a separate
+browser extension (https://github.com/yomidevs/yomitan). Yomitan is not bundled
+or modified here; it is used as an unmodified third-party extension.
