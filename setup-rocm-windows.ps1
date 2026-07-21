@@ -27,25 +27,18 @@
 ===============================================================================
 #>
 
+param([switch]$NoPause)
+
 $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot
 
-# ---- EDIT THESE to current versions if the download URLs 404 -----------------
-# AMD ROCm Windows wheels. Either paste direct URLs here, OR download the .whl /
-# .tar.gz files by hand from the repo below and drop them into a folder named
-# 'rocm-wheels' next to this script -- the script will use local files if present.
+# update these URLs when the AMD release changes
 $RocmRepo = "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/"
 $RocmWheels = @(
     "torch-2.9.1+rocm7.2.1-cp312-cp312-win_amd64.whl",
     "torchvision-0.24.1+rocm7.2.1-cp312-cp312-win_amd64.whl"
 )
-# ROCm SDK packages that must be installed BEFORE torch (filenames vary -- if the
-# direct URLs don't resolve, download them into .\rocm-wheels\ and re-run).
-# NOTE: torch's wheel declares  Requires-Dist: rocm[libraries]==7.2.1 , so the
-# 'rocm' meta-package MUST be installed too -- without it pip falls back to PyPI,
-# finds an unrelated 'rocm 0.1.0', and torch install dies with
-# "No matching distribution found for rocm==7.2.1". AMD ships 'rocm' only as an
-# sdist (.tar.gz), not a .whl, so it's listed with its real extension here:
+# torch requires the matching rocm meta-package; AMD distributes it as an sdist
 $RocmSdk = @(
     "rocm_sdk_core-7.2.1-py3-none-win_amd64.whl",
     "rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl",
@@ -53,11 +46,15 @@ $RocmSdk = @(
     "rocm-7.2.1.tar.gz"
 )
 $TorchPin = "torch==2.9.1+rocm7.2.1"
-# -----------------------------------------------------------------------------
 
 function Say($msg) { Write-Host "`n== $msg" -ForegroundColor Cyan }
 function Assert-NativeSuccess($action) {
     if ($LASTEXITCODE -ne 0) { throw "$action failed with exit code $LASTEXITCODE." }
+}
+function Test-VenvLocation($venvDir) {
+    $cfg = Join-Path $venvDir "pyvenv.cfg"
+    if (-not (Test-Path $cfg)) { return $false }
+    return (Get-Content -Raw $cfg).Contains("command = $PyExe -m venv $venvDir")
 }
 
 $PyDir     = Join-Path $PSScriptRoot ".python312"
@@ -66,7 +63,6 @@ $VenvDir   = Join-Path $PSScriptRoot ".venv-rocm"
 $VenvPy    = Join-Path $VenvDir "Scripts\python.exe"
 $WheelDir  = Join-Path $PSScriptRoot "rocm-wheels"
 
-# --- 1. Standalone Python 3.12 ------------------------------------------------
 if (Test-Path $PyExe) {
     Say "Standalone Python already present: $PyExe"
 } else {
@@ -77,9 +73,15 @@ if (Test-Path $PyExe) {
 & $PyExe --version
 Assert-NativeSuccess "Checking standalone Python"
 
-# --- 2. venv ------------------------------------------------------------------
 if (Test-Path $VenvPy) {
-    Say "2/5  .venv-rocm already exists -- reusing it."
+    if (Test-VenvLocation $VenvDir) {
+        Say "2/5  .venv-rocm already exists -- reusing it."
+    } else {
+        Say "2/5  .venv-rocm belongs to a previous folder location -- rebuilding it here"
+        Remove-Item -Recurse -Force -LiteralPath $VenvDir
+        & $PyExe -m venv $VenvDir
+        Assert-NativeSuccess "Recreating .venv-rocm"
+    }
 } else {
     Say "2/5  Creating .venv-rocm"
     & $PyExe -m venv $VenvDir
@@ -88,14 +90,12 @@ if (Test-Path $VenvPy) {
 & $VenvPy -m pip install --upgrade pip wheel
 Assert-NativeSuccess "Upgrading pip"
 
-# --- helper: resolve a wheel to a local path or a repo URL --------------------
 function Resolve-Pkg($name) {
     $local = Join-Path $WheelDir $name
     if (Test-Path $local) { return $local }
     return ($RocmRepo + $name)
 }
 
-# --- 3. ROCm SDK + torch wheels ----------------------------------------------
 Say "3/5  Installing ROCm SDK + PyTorch wheels"
 Write-Host "     (if these 404, download them into .\rocm-wheels\ and re-run -- see header)"
 $sdkArgs = $RocmSdk | ForEach-Object { Resolve-Pkg $_ }
@@ -105,16 +105,15 @@ $torchArgs = $RocmWheels | ForEach-Object { Resolve-Pkg $_ }
 & $VenvPy -m pip install --no-cache-dir @torchArgs
 Assert-NativeSuccess "Installing ROCm PyTorch"
 
-# --- 4. App deps (pin torch so pip keeps the ROCm build) ----------------------
 Say "4/5  Installing app dependencies (requirements.txt)"
 $constraint = Join-Path $env:TEMP "rocm-torch-constraint.txt"
 Set-Content -Path $constraint -Value $TorchPin -Encoding ascii
 & $VenvPy -m pip install -c $constraint -r requirements.txt
 Assert-NativeSuccess "Installing app dependencies"
 
-# --- 5. Verify ----------------------------------------------------------------
 Say "5/5  Verifying torch sees the GPU"
 & $VenvPy -c "import torch; ok=torch.cuda.is_available(); print('torch', torch.__version__, '| cuda available:', ok); print('device 0:', torch.cuda.get_device_name(0)) if ok else exit('GPU NOT visible -- see TROUBLESHOOTING in README-ROCM.txt')"
 Assert-NativeSuccess "Verifying the GPU"
 
 Write-Host "`nSetup complete. Start the GPU server with:  run-gpu.bat" -ForegroundColor Green
+if (-not $NoPause) { Read-Host "Press Enter to close" | Out-Null }

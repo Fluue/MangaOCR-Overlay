@@ -9,9 +9,9 @@
 ![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB)
 ![Runs locally](https://img.shields.io/badge/network-127.0.0.1%20only-brightgreen)
 
-A Tampermonkey userscript grabs the manga page image, sends it to a small **local**
-Python OCR server, gets back text + bounding boxes, and draws **invisible,
-selectable** text boxes on top of the page. Hover a box and Yomitan pops up just
+A Tampermonkey userscript grabs the manga page image, sends it to a small local
+Python OCR server, gets back text + bounding boxes, and draws invisible,
+selectable text boxes on top of the page. Hover a box and Yomitan pops up just
 like on any normal web page.
 
 ```
@@ -24,7 +24,7 @@ The server pairs [mokuro](https://github.com/kha-white/mokuro)'s trained
 text-block detector with [manga-ocr](https://github.com/kha-white/manga-ocr) to
 find and read Japanese text.
 
-**Everything runs locally.** Image bytes go only to `127.0.0.1:8766`; nothing is
+Everything runs locally. Image bytes go only to `127.0.0.1:8766`; nothing is
 uploaded anywhere.
 
 ---
@@ -51,7 +51,7 @@ https://github.com/user-attachments/assets/3d5c219a-0761-4ce6-8b3c-c0c82687f0ab
 
 
 
-Hover any detected box and **Yomitan** pops up, exactly like normal web text:
+Hover any detected box and Yomitan pops up, exactly like normal web text:
 
 ![Yomitan dictionary popping up over an OCR box (降り → down-train)](docs/screenshot-yomitan.png)
 
@@ -59,7 +59,7 @@ The userscript draws selectable overlay boxes on the page, with an on-page contr
 
 ![OCR overlay boxes drawn over a manga page, plus the control panel](docs/screenshot-overlay.png)
 
-The overlay text is **real and selectable**, highlight it like anything else on the web:
+The overlay text is real and selectable, highlight it like anything else on the web:
 
 ![Selectable text highlighted over the manga art](docs/screenshot-selectable.png)
 
@@ -146,8 +146,8 @@ Just double-click each `.bat` (or run it from a terminal).
 
 - **`setup-cpu.bat`** is a one-time step. It finds Python 3.12 or downloads a
   project-local copy, creates `.venv`, and installs the Python packages.
-- **`run-cpu.bat`** starts the server. **The very first launch downloads the OCR
-  model weights** (a few hundred MB), so wait until you see a line like
+- **`run-cpu.bat`** starts the server. The very first launch downloads the OCR
+  model weights (a few hundred MB), so wait until you see a line like
   `BatchedMangaPageOcr ready (device=cpu, ...)`. Leave this window open while you
   read, it *is* the server.
   
@@ -164,13 +164,13 @@ Pick the script for the site you read:
 | `mangafire.to` | `MangaFireOCR.user.js` |
 | Any other site that serves plain `<img>` manga pages | `MangaOCR.user.js` |
 
-To install one: open the **Tampermonkey dashboard**, then **drag the `.user.js`
-file** from the extracted folder onto it and click **Install**. *(Alternative:
+To install one: open the Tampermonkey dashboard, then drag the `.user.js`
+file from the extracted folder onto it and click **Install**. *(Alternative:
 Tampermonkey ▸ Create a new script, delete the template, paste the file's
 contents, and press Ctrl+S.)*
 
 > **Don't run both scripts on the same site.** The universal `MangaOCR.user.js`
-> ships with an empty whitelist and stays **dormant** until you add the current
+> ships with an empty whitelist and stays dormant until you add the current
 > site: open its panel with **Ctrl+Shift+Y** and click **"Add current site"**.
 
 ### Step 4 Read and look up

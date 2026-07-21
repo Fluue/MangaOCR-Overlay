@@ -1,4 +1,3 @@
-"""Batch mokuro line crops while preserving its detector and output format."""
 from __future__ import annotations
 
 import os
@@ -13,7 +12,7 @@ from mokuro.manga_page_ocr import InvalidImage, MangaPageOcr
 from mokuro.utils import imread
 
 
-# Line crops per generate() call. Override with OCR_BATCH_SIZE.
+# crops per generate() call
 DEFAULT_OCR_BATCH_SIZE = int(os.environ.get("OCR_BATCH_SIZE", "16"))
 
 
@@ -24,7 +23,6 @@ class BatchedMangaPageOcr(MangaPageOcr):
 
     @property
     def device(self):
-        """The torch device the OCR model lives on (cpu / cuda / privateuseone)."""
         if self.disable_ocr:
             return "cpu (detector/ocr disabled)"
         return str(self.mocr.model.device)
@@ -43,7 +41,6 @@ class BatchedMangaPageOcr(MangaPageOcr):
             img, refine_mode=1, keep_undetected_mask=True
         )
 
-        # Build blocks and remember each crop's target line.
         crops: list[Image.Image] = []
         owners: list[tuple[int, int]] = []  # (block index, line index) per crop
         blocks: list[dict] = []
@@ -82,7 +79,6 @@ class BatchedMangaPageOcr(MangaPageOcr):
 
         texts = self._ocr_batch(crops)
 
-        # Reassemble chunks in their original line order.
         for (blk_idx, line_idx), text in zip(owners, texts):
             blocks[blk_idx]["lines"][line_idx] += text
 
@@ -91,13 +87,6 @@ class BatchedMangaPageOcr(MangaPageOcr):
 
     @torch.no_grad()
     def _ocr_batch(self, images: list[Image.Image]) -> list[str]:
-        """Run manga-ocr over a list of crops, micro-batched, results in original
-        order. Crops are grouped by width before batching: a batched generate()
-        runs until the LONGEST sequence in the batch emits EOS, so mixing a long
-        line with short ones makes the short ones wait. Wider crop ~ more text ~
-        longer output, so width-bucketing keeps each batch's lengths similar and
-        cuts that padding waste. Bucketing is purely an ordering optimization —
-        every crop is still decoded independently, so output is unchanged."""
         if not images:
             return []
 
@@ -105,7 +94,7 @@ class BatchedMangaPageOcr(MangaPageOcr):
         model = mocr.model
         out: list[str | None] = [None] * len(images)
 
-        # Similar-width crops usually decode to similar lengths.
+        # group similar decode lengths
         order = sorted(range(len(images)), key=lambda i: images[i].width, reverse=True)
 
         for start in range(0, len(order), self.ocr_batch_size):

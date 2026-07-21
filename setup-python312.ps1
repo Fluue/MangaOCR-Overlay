@@ -1,7 +1,7 @@
-<##
+<#
 Downloads the standalone CPython build used by the local virtual environments.
 It installs only under this release folder and does not change system Python.
-##>
+#>
 
 $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MangaFire OCR
 // @namespace    local.mangafire-ocr
-// @version      1.3.0
+// @version      1.8.3
 // @description  Descrambles mangafire.to page images and OCRs them through the local Python server so Yomitan can read the Japanese text. Works around the site's blocked devtools and scrambled images. Draggable/minimizable panel + optional OCR-result cache.
 // @match        *://mangafire.to/*
 // @match        *://*.mangafire.to/*
@@ -18,28 +18,7 @@
 // @connect      *
 // ==/UserScript==
 
-/*
- * WHY THIS EXISTS
- * --------------
- * mangafire.to requires special handling because:
- *   1. The reader page loads empty; page images arrive via an AJAX call to
- *      /ajax/read/volume (or /chapter) that is signed with a "vrf" token its
- *      obfuscated bundle generates. You cannot easily replay that call yourself.
- *   2. The image files on the CDN are TILE-SCRAMBLED. Each page entry from the
- *      API looks like [url, ?, offset]; when offset > 0 the file is shuffled and
- *      must be descrambled (200px grid, modular row/column rotation by offset).
- *   3. It blocks F12 so you can't inspect any of the above.
- *
- * STRATEGY
- * --------
- * We don't reverse-engineer the vrf. We let the SITE'S OWN JS make the signed
- * API call, then we read the JSON response it gets back (by hooking fetch and
- * XMLHttpRequest). That gives us url -> offset for every page. We then fetch the
- * scrambled bytes ourselves, descramble them in a canvas with the exact same
- * algorithm the Tachiyomi/Mihon extension uses, and POST the clean image to your
- * existing OCR server (ocr_server.py on 127.0.0.1:8766). The on-screen panel
- * doubles as your "inspector" since devtools is locked.
- */
+/* Capture the reader's signed response, then descramble and OCR its page images. */
 
 (() => {
     "use strict";
@@ -47,7 +26,6 @@
     const SERVER_URL = "http://127.0.0.1:8766/ocr";
     const HEALTH_URL = "http://127.0.0.1:8766/health";
 
-    // ---- Descramble constants (must match the site / Mihon extension) ----
     const PIECE_SIZE = 200;
     const MIN_SPLIT_COUNT = 5;
 
@@ -55,34 +33,27 @@
         enabled: true,
         orientation: "vertical",
         overlayVisible: true,
-        minSize: 200,        // min element px size to treat as a manga page
+        showOutlines: false,
+        minSize: 200,
         autoDelayMs: 700,
-        // Only run on Japanese chapters. mangafire reader URLs encode the
-        // language as a path segment (/read/<slug>/<lang>/<chapter>), e.g.
-        // .../flying-witchh.y3mp/ja/volume-9 vs .../en/volume-9. When this is on
-        // and the chapter language isn't "ja", the whole pipeline stays dormant
-        // (OCRing an English scanlation with a Japanese-only model is pointless).
+        // leave non-Japanese chapters dormant
         requireJapanese: true,
-        // Warm the cache for the next N pages in the background so navigating
-        // forward is an instant cache hit instead of a ~1.4s/page wait. The
-        // site's /ajax/read response hands us every page URL up front, so we can
-        // fetch+descramble+OCR ahead of the reader. 0 disables preloading.
-        preloadCount: 3,
-        // GUI persistence
+        preloadCount: 0,
         panelX: null,
         panelY: null,
+        panelMinX: null,
+        panelMinY: null,
         panelCollapsed: false,
-        // "off" | "session" (in-memory, this tab only) | "persistent" (GM storage, survives restart)
         cacheMode: "session",
     };
 
     const CACHE_KEY = "mf_ocr_cache";
-    const CACHE_MAX_ENTRIES = 600; // Persistent-cache entry cap
+    // invalidates persistent OCR from older script/model versions
+    const CACHE_VERSION = "1.7.0";
+    const CACHE_MAX_ENTRIES = 600;
+    const CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
-    // Built-in host whitelist. The @match above already restricts this script to
-    // mangafire.to, so this is a redundant safety net: nothing runs (no API
-    // hooks, no panel, no overlays) unless the current host matches an entry.
-    // Edit this array if mangafire ever moves to a new domain.
+    // defensive host gate; update if MangaFire moves domains
     const GUI_WHITELIST = ["mangafire.to"];
 
     function hostAllowed() {
@@ -90,18 +61,11 @@
         return GUI_WHITELIST.some((n) => host === n || host.endsWith(`.${n}`));
     }
 
-    // Language of the current reader page, parsed from the URL. mangafire reader
-    // URLs are /read/<slug>/<lang>/<type>-<num> (e.g. .../ja/volume-9). Returns
-    // the lowercased 2-3 letter code, or null when not on a reader page (e.g. the
-    // series landing page) — those have nothing to OCR anyway.
     function currentLanguage() {
         const m = location.pathname.match(/\/read\/[^/]+\/([a-z]{2,3})(?:\/|$)/i);
         return m ? m[1].toLowerCase() : null;
     }
 
-    // True when OCR should run for the current page's language. With the gate on
-    // we only run on "ja"; an undetectable language (null, i.e. not a reader
-    // page) fails OPEN because there are no manga pages there to act on.
     function languageAllowed() {
         if (!STATE.settings.requireJapanese) return true;
         const lang = currentLanguage();
@@ -110,22 +74,18 @@
 
     const STATE = {
         settings: loadSettings(),
-        // Map of scrambled image URL (without #fragment) -> offset integer.
         offsets: new Map(),
-        // Capture log for the on-page inspector.
         captures: [],
         scanTimer: null,
         activeRequests: 0,
         maxConcurrentRequests: 1,
         foregroundWaiters: 0,
-        memCache: new Map(),   // short-term OCR-result cache (in-memory only)
-        preloading: new Set(), // page keys currently being warmed in the background
+        memCache: new Map(),
+        preloading: new Set(),
+        preloadGeneration: 0,
     };
 
-    // ============================================================
-    // 1. API HOOKS  — capture url -> offset from the page's own
-    //    authenticated /ajax/read/... response. Installed immediately.
-    // ============================================================
+    // capture URL-to-offset mappings from the reader response
 
     function ingestApiPayload(text, sourceUrl) {
         let data;
@@ -138,7 +98,7 @@
         images.forEach((entry, index) => {
             if (!Array.isArray(entry)) return;
             const url = entry[0];
-            // offset is the last numeric field; Mihon reads entry[2].
+            // matches Mihon's entry[2] offset
             const offset = Number(entry[2] != null ? entry[2] : 0) || 0;
             if (typeof url !== "string") return;
             STATE.offsets.set(stripHash(url), offset);
@@ -158,7 +118,6 @@
     }
 
     function installApiHooks() {
-        // Hook fetch
         const _fetch = window.fetch;
         if (_fetch) {
             window.fetch = function (...args) {
@@ -173,7 +132,7 @@
             };
         }
 
-        // Hook XMLHttpRequest (jQuery 1.9.1 on the page uses this, not fetch)
+        // the page's jQuery uses XMLHttpRequest
         const XHR = window.XMLHttpRequest;
         const _open = XHR.prototype.open;
         const _send = XHR.prototype.send;
@@ -191,20 +150,14 @@
         };
     }
 
-    // Install at document-start so we catch the site's own /ajax/read call —
-    // but only on a whitelisted host and a Japanese chapter. (Language is in the
-    // URL, available immediately at document-start; switching language reloads
-    // the reader, which re-runs this script.)
+    // install before the reader requests page metadata
     if (hostAllowed() && languageAllowed()) installApiHooks();
 
-    // ============================================================
-    // 2. DESCRAMBLE  (exact port of Mihon's ImageInterceptor.kt)
-    // ============================================================
+    // ported from Mihon's ImageInterceptor.kt
 
     function ceilDiv(a, b) { return Math.floor((a + b - 1) / b); }
     function stripHash(u) { return String(u).split("#")[0]; }
 
-    // bitmap: HTMLImageElement | ImageBitmap. Returns a <canvas>.
     function descrambleToCanvas(bitmap, offset) {
         const width = bitmap.width;
         const height = bitmap.height;
@@ -246,7 +199,6 @@
         });
     }
 
-    // Fetch raw bytes (CORS-free via GM) and build a drawable bitmap.
     function fetchBitmap(url) {
         return new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
@@ -276,16 +228,11 @@
         });
     }
 
-    // ============================================================
-    // 3. FIND VISIBLE PAGES (img or canvas) and produce a clean blob
-    // ============================================================
 
     function getReaderElements() {
-        // Manga pages can render as <img> (scrambled src) or <canvas> (already
-        // descrambled by the site). Collect both, large + on-screen.
+            // pages may be images or already-descrambled canvases
         const els = [...document.querySelectorAll("#page-wrapper img, #page-wrapper canvas, .page img, .page canvas")];
         if (els.length === 0) {
-            // Fallback: any large img/canvas on the page.
             els.push(...document.querySelectorAll("img, canvas"));
         }
         const min = STATE.settings.minSize;
@@ -304,18 +251,14 @@
 
     async function getCleanBlob(el) {
         if (el.tagName === "CANVAS") {
-            // The site already descrambled onto this canvas. Try to export it.
             try {
                 return await canvasToBlob(el);
             } catch (e) {
-                // Tainted canvas (cross-origin). Fall through to URL path below
-                // if we can find a source URL — otherwise give up on this el.
+                // a tainted canvas may still have a usable source URL
                 throw new Error("canvas is tainted, cannot read pixels: " + e.message);
             }
         }
 
-        // <img>: take its source URL, look up the offset we captured, fetch the
-        // scrambled bytes ourselves and descramble.
         const src = el.currentSrc || el.src || el.dataset.src || "";
         if (!src || src.startsWith("data:")) throw new Error("img has no usable src");
         const key = stripHash(src);
@@ -326,9 +269,6 @@
         return await canvasToBlob(canvas);
     }
 
-    // ============================================================
-    // 4. OCR + OVERLAY  (server contract identical to your universal script)
-    // ============================================================
 
     function sendToOcr(blob) {
         const form = new FormData();
@@ -383,6 +323,7 @@
         layer.className = "mf-ocr-layer";
         layer.dataset.src = elementId(el);
         layer.classList.toggle("hidden", !STATE.settings.overlayVisible);
+        layer.classList.toggle("show-outlines", STATE.settings.showOutlines);
         layer.style.left = `${dr.left + scrollX}px`;
         layer.style.top = `${dr.top + scrollY}px`;
         layer.style.width = `${dr.width}px`;
@@ -395,11 +336,10 @@
         for (const item of result.items) {
             const text = String(item.text || "").replace(/\s+$/g, "");
             if (!text) continue;
-            // Prefer the detector's per-block orientation; fall back to the panel setting.
             const vertical = item.vertical != null ? item.vertical : (STATE.settings.orientation === "vertical");
             const node = document.createElement("div");
             node.className = "mf-ocr-text" + (vertical ? "" : " horizontal");
-            node.textContent = text;          // contains "\n" between lines → real columns
+            node.textContent = text;
             node.title = text;
             const w = Math.max(8, item.w * sx);
             const h = Math.max(8, item.h * sy);
@@ -407,11 +347,10 @@
             node.style.top = `${item.y * sy}px`;
             node.style.width = `${w}px`;
             node.style.height = `${h}px`;
-            // Use mokuro's measured font size when available (handles multi-line
-            // blocks correctly); otherwise estimate from the box thickness.
+            // older servers do not return mokuro's measured font size
             const estimate = vertical ? w * 0.85 : h * 0.8;
             const fontPx = item.font_size ? item.font_size * fontScale : estimate;
-            node.style.fontSize = `${Math.max(10, Math.min(42, fontPx))}px`;
+            node.style.fontSize = `${Math.max(1, fontPx)}px`;
             layer.appendChild(node);
         }
         document.body.appendChild(layer);
@@ -420,6 +359,7 @@
     async function processElement(el) {
         if (el.dataset.mfOcrState === "processing") return;
         el.dataset.mfOcrState = "processing";
+        cancelQueuedPreloads();
         await acquireRequestSlot(false);
         try {
             const key = cacheKeyFor(el);
@@ -464,21 +404,14 @@
             setStatus(`Idle — chapter language is ${lang}, not JA. Turn off "Only Japanese" to override.`);
             return;
         }
-        // Drop overlays left behind by pages the reader has swapped out/hidden
-        // (e.g. after clicking next page) before drawing anything new.
         pruneOrphanOverlays();
-        // In auto mode only touch pages we've never seen. Manual "OCR now"
-        // (force) reprocesses everything visible. This stops the endless re-OCR
-        // loop where overlay/status DOM changes kept re-triggering a scan.
+        // normal scans skip pages already processed
         const els = getReaderElements().filter((el) => force || needsOcr(el));
         if (els.length === 0) return;
         for (const el of els) await processElement(el);
     }
 
-    // Auto-mode work filter: OCR a page we've never touched, OR one whose source
-    // URL changed (the reader reused this element for the next page — its old
-    // overlay is now stale). Done/error pages with an unchanged src are skipped
-    // so overlay/status DOM churn can't re-trigger an endless scan loop.
+    // reused page elements need fresh OCR; unchanged ones avoid scan loops
     function needsOcr(el) {
         if (!el.dataset.mfOcrState) return true;
         const key = cacheKeyFor(el);
@@ -490,17 +423,13 @@
         STATE.scanTimer = setTimeout(() => scan(false), STATE.settings.autoDelayMs);
     }
 
-    // ---- Preload (read-ahead) -------------------------------------------------
-    // The /ajax/read response gives us every page's URL + offset for the whole
-    // chapter up front (STATE.captures). After OCRing the page you're on, warm
-    // the cache for the next N pages so flipping forward is an instant cache hit.
+    // reader metadata includes the chapter's URLs and offsets
 
-    // Unique page URLs in capture order (dedupes repeat API responses).
     function orderedPageUrls() {
         const seen = new Set();
         const list = [];
         for (const c of STATE.captures) {
-            const k = stripHash(c.url);
+            const k = cacheKeyForUrl(c.url);
             if (seen.has(k)) continue;
             seen.add(k);
             list.push({ key: k, url: c.url, offset: c.offset });
@@ -508,11 +437,14 @@
         return list;
     }
 
-    // Fetch + descramble + OCR one page WITHOUT building an overlay, storing the
-    // result in the cache keyed by URL. Best-effort: failures are swallowed.
-    async function preloadOne(page) {
+    function cancelQueuedPreloads() {
+        STATE.preloadGeneration += 1;
+    }
+
+    async function preloadOne(page, generation) {
         try {
             await acquireRequestSlot(true);
+            if (generation !== STATE.preloadGeneration) { releaseRequestSlot(); return; }
             if (cacheGet(page.key)) { releaseRequestSlot(); return; }
             try {
                 const bitmap = await fetchBitmap(page.url);
@@ -529,20 +461,20 @@
         }
     }
 
-    // Kick off background warming for the N pages after `currentKey`.
     function preloadAhead(currentKey) {
         const n = STATE.settings.preloadCount | 0;
         if (n <= 0 || !currentKey) return;
         if (!STATE.settings.enabled || !languageAllowed()) return;
-        if (STATE.settings.cacheMode === "off") return; // nowhere to store the result
+        if (STATE.settings.cacheMode === "off") return;
         const list = orderedPageUrls();
         const idx = list.findIndex((p) => p.key === currentKey);
         if (idx < 0) return;
+        const generation = STATE.preloadGeneration;
         for (let i = idx + 1; i <= idx + n && i < list.length; i++) {
             const page = list[i];
             if (cacheGet(page.key) || STATE.preloading.has(page.key)) continue;
             STATE.preloading.add(page.key);
-            preloadOne(page).finally(() => STATE.preloading.delete(page.key));
+            preloadOne(page, generation).finally(() => STATE.preloading.delete(page.key));
         }
     }
 
@@ -563,9 +495,6 @@
         document.querySelectorAll(".mf-ocr-layer").forEach((l) => l.remove());
     }
 
-    // ============================================================
-    // 5. ON-PAGE PANEL  (your replacement for the blocked devtools)
-    // ============================================================
 
     function loadSettings() {
         try { return { ...DEFAULT_SETTINGS, ...JSON.parse(GM_getValue("mf_ocr_settings", "{}")) }; }
@@ -573,28 +502,35 @@
     }
     function saveSettings() { GM_setValue("mf_ocr_settings", JSON.stringify(STATE.settings)); }
 
-    // ---- OCR-result cache (keyed by the page's source URL) ----------------
-    // "session"   = in-memory Map only; gone when the tab closes/reloads.
-    // "persistent"= also mirrored to GM storage so re-reading a chapter later
-    //               (even after a browser restart) skips fetch+descramble+OCR.
+    function cacheKeyForUrl(src) {
+        return src && !src.startsWith("data:") ? `${CACHE_VERSION}:${stripHash(src)}` : null;
+    }
+
     function cacheKeyFor(el) {
-        if (!el || el.tagName === "CANVAS") return null; // canvas has no stable URL
-        const src = el.currentSrc || el.src || el.dataset.src || "";
-        return src && !src.startsWith("data:") ? stripHash(src) : null;
+        if (!el || el.tagName === "CANVAS") return null;
+        return cacheKeyForUrl(el.currentSrc || el.src || el.dataset.src || "");
     }
 
     function elementStillMatches(el, key) {
         return el.isConnected && (el.tagName === "CANVAS" || cacheKeyFor(el) === key);
     }
-    function loadPersistentCache() {
-        try { return JSON.parse(GM_getValue(CACHE_KEY, "{}")) || {}; } catch { return {}; }
+    function emptyPersistentCache() {
+        return { version: CACHE_VERSION, entries: {} };
     }
-    function savePersistentCache(obj) { GM_setValue(CACHE_KEY, JSON.stringify(obj)); }
+    function loadPersistentCache() {
+        try {
+            const store = JSON.parse(GM_getValue(CACHE_KEY, "{}"));
+            return store && store.version === CACHE_VERSION && store.entries
+                ? store
+                : emptyPersistentCache();
+        } catch { return emptyPersistentCache(); }
+    }
+    function savePersistentCache(store) { GM_setValue(CACHE_KEY, JSON.stringify(store)); }
     function cacheGet(key) {
         if (!key || STATE.settings.cacheMode === "off") return null;
         if (STATE.memCache.has(key)) return STATE.memCache.get(key);
         if (STATE.settings.cacheMode === "persistent") {
-            const hit = loadPersistentCache()[key];
+            const hit = loadPersistentCache().entries[key];
             if (hit && hit.r) { STATE.memCache.set(key, hit.r); return hit.r; }
         }
         return null;
@@ -603,29 +539,27 @@
         if (!key || STATE.settings.cacheMode === "off") return;
         STATE.memCache.set(key, result);
         if (STATE.settings.cacheMode === "persistent") {
-            const store = loadPersistentCache();
-            store[key] = { t: Date.now(), r: result };
-            const keys = Object.keys(store);
-            if (keys.length > CACHE_MAX_ENTRIES) { // Evict oldest write
-                keys.sort((a, b) => (store[a].t || 0) - (store[b].t || 0));
-                for (let i = 0; i < keys.length - CACHE_MAX_ENTRIES; i++) delete store[keys[i]];
+            const cache = loadPersistentCache();
+            const entries = cache.entries;
+            entries[key] = { t: Date.now(), r: result };
+            const oldestFirst = () => Object.keys(entries)
+                .sort((a, b) => (entries[a].t || 0) - (entries[b].t || 0));
+            let keys = oldestFirst();
+            while (keys.length > CACHE_MAX_ENTRIES || new TextEncoder().encode(JSON.stringify(cache)).byteLength > CACHE_MAX_BYTES) {
+                delete entries[keys.shift()];
+                keys = oldestFirst();
             }
-            savePersistentCache(store);
+            savePersistentCache(cache);
         }
     }
     function clearCache() {
         const n = STATE.memCache.size;
         STATE.memCache.clear();
-        savePersistentCache({});
+        savePersistentCache(emptyPersistentCache());
         return n;
     }
 
-    // Remove overlays whose source page is no longer "live": element removed,
-    // collapsed to zero size, or slid fully off-screen. The last case is how
-    // mangafire's one-page reader works — it keeps previous pages in the DOM at
-    // full size and just translates them out of view, so neither a childList
-    // mutation nor a scroll event fires. Clearing the element's OCR state lets it
-    // re-OCR (instantly, from cache) if it slides back into view.
+    // carousel pages remain in the DOM after moving offscreen
     function pruneOrphanOverlays() {
         document.querySelectorAll(".mf-ocr-layer").forEach((layer) => {
             const el = document.querySelector(`[data-mf-ocr-id="${CSS.escape(layer.dataset.src)}"]`);
@@ -639,11 +573,7 @@
         });
     }
 
-    // Polling fallback for readers that change pages WITHOUT a childList mutation
-    // or scroll event (mangafire's one-page carousel slides via CSS transform).
-    // It only repositions/prunes overlays and, when the visible page's image URL
-    // actually changes, kicks a single scan. It NEVER force-scans, so done pages
-    // (unchanged src) are skipped — it cannot start the auto-OCR loop.
+    // carousel page changes do not emit mutations or scroll events
     const RECONCILE_MS = 400;
     let _lastReaderSig = null;
 
@@ -663,8 +593,6 @@
         }
     }
 
-    // The line the status field settles back to when idle — reflects both the
-    // Auto-OCR toggle and the Japanese-only language gate.
     function idleStatusText() {
         if (!STATE.settings.enabled) return "Disabled.";
         if (!languageAllowed()) return `Idle — language is ${(currentLanguage() || "?").toUpperCase()}, not JA.`;
@@ -713,36 +641,50 @@
 
     function buildPanel() {
         GM_addStyle(`
-            #mf-ocr-panel{position:fixed;z-index:2147483647;right:14px;bottom:14px;width:320px;
-                padding:12px;color:#fff;background:rgba(16,16,20,.95);border-radius:10px;
-                box-shadow:0 8px 28px rgba(0,0,0,.45);font:13px/1.35 system-ui,Segoe UI,sans-serif;}
-            #mf-ocr-header{display:flex;align-items:center;justify-content:space-between;gap:8px;
-                margin-bottom:8px;cursor:move;user-select:none;-webkit-user-select:none;}
+            #mf-ocr-panel{position:fixed;z-index:2147483647;right:14px;bottom:14px;width:340px;
+                padding:0;color:#e8eaed;background:#131324;border:1px solid #292941;border-radius:2px;
+                box-shadow:0 14px 36px rgba(0,0,0,.42);font:12px/1.35 system-ui,Segoe UI,sans-serif;}
+            #mf-ocr-header{display:none;align-items:center;justify-content:space-between;gap:8px;
+                margin:0;padding:11px 12px;background:#1b1b31;border-bottom:1px solid #34344f;
+                cursor:move;user-select:none;-webkit-user-select:none;}
+            #mf-ocr-panel.collapsed #mf-ocr-header{display:flex;}
             #mf-ocr-header .mf-ocr-title{font-weight:700;}
-            #mf-ocr-min{width:auto;margin:0;padding:2px 9px;border-radius:6px;border:1px solid #555;
-                background:#333;color:#fff;font-size:15px;line-height:1;cursor:pointer;}
+            #mf-ocr-min,#mf-ocr-min-collapsed{width:auto !important;margin:0 !important;padding:2px 8px !important;
+                border-radius:6px;border:1px solid #2d2d4a;background:#131324 !important;color:#fff;font-size:15px;line-height:1;cursor:pointer;}
             #mf-ocr-panel.collapsed{width:auto;}
-            #mf-ocr-panel.collapsed #mf-ocr-body{display:none;}
-            #mf-ocr-panel button,#mf-ocr-panel select{width:100%;box-sizing:border-box;margin-top:7px;
-                padding:7px;border-radius:6px;border:1px solid #555;background:#222;color:#fff;font-size:13px;cursor:pointer;}
-            #mf-ocr-panel button.primary{background:#2d5bd1;border-color:#4771df;}
-            #mf-ocr-panel label{display:flex;gap:8px;align-items:center;margin-top:8px;}
+            #mf-ocr-panel.collapsed #mf-ocr-body,#mf-ocr-panel.collapsed #mf-ocr-status{display:none;}
+            #mf-ocr-body{padding:12px;}
+            #mf-ocr-panel .mf-section + .mf-section{margin-top:12px;}
+            #mf-ocr-panel .mf-section-title{margin:0 0 7px;color:#a1a1aa;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;}
+            #mf-ocr-panel .mf-settings-heading{display:flex;align-items:center;justify-content:space-between;cursor:move;user-select:none;-webkit-user-select:none;}
+            #mf-ocr-panel button,#mf-ocr-panel select,#mf-ocr-panel input{box-sizing:border-box;margin-top:0;padding:6px 8px;border-radius:8px;border:1px solid #454c58;background:#252a31;color:#e8eaed;font-size:12px;}
+            #mf-ocr-panel button{width:100%;cursor:pointer;background:#385dca;border-color:#5476dc;}
+            #mf-ocr-panel button.secondary{background:#343941;border-color:#4b5360;}
+            #mf-ocr-panel button.danger{border-color:rgba(190,24,93,.55);background:rgba(136,19,55,.2);color:#fda4af;}
+            #mf-ocr-panel label{display:flex;gap:8px;align-items:center;margin-top:0;}
             #mf-ocr-panel label input{width:auto;margin:0;}
-            #mf-ocr-preload{width:58px;text-align:center;padding:4px;border-radius:6px;
-                border:1px solid #555;background:#222;color:#fff;font-size:13px;}
-            #mf-ocr-status{margin-top:8px;color:#ddd;min-height:18px;}
-            #mf-ocr-inspect{margin-top:8px;max-height:140px;overflow:auto;white-space:pre-wrap;
-                word-break:break-all;font:11px/1.3 ui-monospace,Consolas,monospace;color:#9fd;background:#111;
-                padding:6px;border-radius:6px;border:1px solid #333;}
-            .mf-ocr-layer{position:absolute;z-index:2147483000;pointer-events:none;}
+            #mf-ocr-preload{width:56px;text-align:center;padding:4px;}
+            #mf-ocr-status{border-top:1px solid #34344f;background:#10101f;min-height:18px;padding:8px 12px;color:#d4d4d8;font-size:11px;}
+            #mf-ocr-panel .mf-field-label{display:block;margin:0 0 3px;color:#d4d4d8;font-size:11px;font-weight:600;white-space:nowrap;}
+            #mf-ocr-panel .mf-grid{display:grid;grid-template-columns:1fr;gap:7px;}
+            #mf-ocr-panel .mf-toggle-row{justify-content:space-between;border:0;border-radius:6px;background:transparent;padding:5px 4px;cursor:pointer;transition:background .15s ease;}
+            #mf-ocr-panel .mf-toggle-row:hover{background:rgba(63,70,82,.48);}
+            #mf-ocr-panel .mf-preload-row{display:flex;align-items:center;gap:6px;margin-top:7px;color:#d4d4d8;font-size:12px;}
+            #mf-ocr-panel .mf-actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;}
+            #mf-ocr-panel .mf-actions button + button{margin-top:5px;}
+            #mf-ocr-inspect{margin-top:5px;max-height:72px;overflow:auto;white-space:pre-wrap;
+                word-break:break-all;font:10px/1.3 ui-monospace,Consolas,monospace;color:#d4d4d8;background:#10101f;
+                padding:6px;border-radius:6px;border:1px solid #34344f;}
+            .mf-ocr-layer{position:absolute;z-index:10;pointer-events:none;}
             .mf-ocr-layer.hidden{display:none;}
             .mf-ocr-text{position:absolute;box-sizing:border-box;pointer-events:auto;user-select:text;
-                color:rgba(0,0,0,.01);background:rgba(255,255,255,.01);border:1px dashed rgba(60,120,255,.35);
-                white-space:pre;writing-mode:vertical-rl;text-orientation:upright;line-height:1.1;
+                color:transparent;background:transparent;border:0;
+                white-space:pre;writing-mode:vertical-rl;text-orientation:upright;line-height:1;
                 font-family:"Noto Sans JP","Yu Gothic","Meiryo",sans-serif;}
             .mf-ocr-text.horizontal{writing-mode:horizontal-tb;text-orientation:mixed;}
+            .mf-ocr-layer.show-outlines .mf-ocr-text{outline:1px dashed rgba(88,145,255,.65);outline-offset:-1px;}
             .mf-ocr-text:hover{color:#000;background:rgba(255,255,210,.92);border:1px solid rgba(60,120,255,.9);
-                z-index:2147483500;padding:2px;min-width:max-content;min-height:max-content;}
+                border:0;z-index:11;padding:2px;min-width:max-content;min-height:max-content;}
         `);
 
         const panel = document.createElement("div");
@@ -753,50 +695,56 @@
                 <button id="mf-ocr-min" title="Minimize / restore">▁</button>
             </div>
             <div id="mf-ocr-body">
-                <label><input id="mf-ocr-enabled" type="checkbox"> Auto-OCR pages</label>
-                <label title="mangafire encodes the language in the URL (/read/slug/ja/...). When on, the script stays dormant on non-Japanese chapters."><input id="mf-ocr-jaonly" type="checkbox"> Only Japanese (ja) chapters</label>
-                <select id="mf-ocr-orientation">
-                    <option value="vertical">Vertical text (most manga)</option>
-                    <option value="horizontal">Horizontal text</option>
-                </select>
-                <select id="mf-ocr-cache" title="Cache OCR results to skip re-processing pages">
-                    <option value="off">Cache: off</option>
-                    <option value="session">Cache: session (this tab)</option>
-                    <option value="persistent">Cache: persistent (saved)</option>
-                </select>
-                <label title="Warm the cache for upcoming pages so flipping forward is instant. Needs cache on. 0 = off.">Preload next <input id="mf-ocr-preload" type="number" min="0" max="20" step="1"> page(s)</label>
-                <button id="mf-ocr-run" class="primary">OCR visible page(s) now</button>
-                <button id="mf-ocr-test">Test OCR server</button>
-                <button id="mf-ocr-toggle">Hide/show overlays</button>
-                <button id="mf-ocr-clear">Clear overlays</button>
-                <button id="mf-ocr-clear-cache">Clear OCR cache</button>
-                <div id="mf-ocr-status">Ready.</div>
-                <div id="mf-ocr-inspect">No page URLs captured yet — open/scroll the reader.</div>
+                <section class="mf-section"><h2 class="mf-section-title">OCR settings</h2>
+                    <label class="mf-toggle-row"><span>Auto-OCR pages</span><input id="mf-ocr-enabled" type="checkbox"></label>
+                    <label class="mf-toggle-row" style="margin-top:4px"><span>Show text-box outlines</span><input id="mf-ocr-outlines" type="checkbox"></label>
+                    <label class="mf-toggle-row" style="margin-top:4px" title="mangafire encodes the language in the URL."><span>Only Japanese chapters</span><input id="mf-ocr-jaonly" type="checkbox"></label>
+                    <div class="mf-grid" style="margin-top:7px"><label><span class="mf-field-label">Text orientation</span><select id="mf-ocr-orientation"><option value="vertical">Vertical text</option><option value="horizontal">Horizontal text</option></select></label><label><span class="mf-field-label">OCR result cache</span><select id="mf-ocr-cache"><option value="off">Disabled</option><option value="session">Session only</option><option value="persistent">Persistent</option></select></label></div>
+                    <label class="mf-preload-row">Preload next <input id="mf-ocr-preload" type="number" min="0" max="20" step="1"> pages</label>
+                </section>
+                <section class="mf-section"><button id="mf-ocr-run">OCR visible page(s) now</button></section>
+                <section class="mf-section mf-actions"><div><h2 class="mf-section-title">Overlays</h2><button id="mf-ocr-toggle" class="secondary">Hide/show overlays</button><button id="mf-ocr-clear" class="secondary">Clear overlays</button></div><div><h2 class="mf-section-title">Support &amp; cache</h2><button id="mf-ocr-test" class="secondary">Test server</button><button id="mf-ocr-clear-cache" class="danger">Clear OCR cache</button></div></section>
+                <section class="mf-section"><h2 class="mf-section-title">Reader inspector</h2><div id="mf-ocr-inspect">No page URLs captured yet — open/scroll the reader.</div></section>
             </div>
+            <div id="mf-ocr-status">Ready.</div>
         `;
         document.body.appendChild(panel);
 
-        applyPanelPosition(panel);
         panel.classList.toggle("collapsed", STATE.settings.panelCollapsed);
+        applyPanelPosition(panel, STATE.settings.panelCollapsed);
 
         const enabled = panel.querySelector("#mf-ocr-enabled");
+        const settingsHeading = panel.querySelector(".mf-section-title");
+        const minimizeButton = panel.querySelector("#mf-ocr-min");
+        const collapsedMinimizeButton = minimizeButton.cloneNode(true);
+        collapsedMinimizeButton.id = "mf-ocr-min-collapsed";
+        panel.querySelector("#mf-ocr-header").appendChild(collapsedMinimizeButton);
+        settingsHeading.classList.add("mf-settings-heading");
+        settingsHeading.appendChild(minimizeButton);
+        const outlines = panel.querySelector("#mf-ocr-outlines");
         const jaOnly = panel.querySelector("#mf-ocr-jaonly");
         const orient = panel.querySelector("#mf-ocr-orientation");
         const cache = panel.querySelector("#mf-ocr-cache");
         const preload = panel.querySelector("#mf-ocr-preload");
         enabled.checked = STATE.settings.enabled;
+        outlines.checked = STATE.settings.showOutlines;
         jaOnly.checked = STATE.settings.requireJapanese;
         orient.value = STATE.settings.orientation;
         cache.value = STATE.settings.cacheMode;
         preload.value = STATE.settings.preloadCount;
 
         enabled.onchange = () => { STATE.settings.enabled = enabled.checked; saveSettings(); scheduleScan(); };
+        outlines.onchange = () => {
+            STATE.settings.showOutlines = outlines.checked; saveSettings();
+            document.querySelectorAll(".mf-ocr-layer").forEach((layer) => layer.classList.toggle("show-outlines", STATE.settings.showOutlines));
+        };
         jaOnly.onchange = () => { STATE.settings.requireJapanese = jaOnly.checked; saveSettings(); reflectLanguageStatus(); scheduleScan(); };
         orient.onchange = () => { STATE.settings.orientation = orient.value; saveSettings(); resetProcessed(); scheduleScan(); };
         cache.onchange = () => { STATE.settings.cacheMode = cache.value; saveSettings(); setStatus(`Cache: ${cache.value}.`); };
         preload.onchange = () => {
             const n = Math.max(0, Math.min(20, parseInt(preload.value, 10) || 0));
             STATE.settings.preloadCount = n; preload.value = n; saveSettings();
+            if (n === 0) cancelQueuedPreloads();
             setStatus(n ? `Preloading next ${n} page(s).` : "Preload off.");
         };
         panel.querySelector("#mf-ocr-run").onclick = () => scan(true);
@@ -816,46 +764,67 @@
             });
         };
 
-        // Minimize / restore (collapses everything but the header).
-        panel.querySelector("#mf-ocr-min").onclick = () => {
+        const toggleMinimize = () => {
+            // minimized and expanded positions are independent
+            savePanelPosition(panel, STATE.settings.panelCollapsed);
             STATE.settings.panelCollapsed = !STATE.settings.panelCollapsed;
             panel.classList.toggle("collapsed", STATE.settings.panelCollapsed);
-            // On restore the panel grows back to full size. If it was minimized
-            // near a viewport edge, the expanded body overflows the page until
-            // a drag re-clamps it. Pull it back into view immediately (next frame
-            // so the expanded width/height is measurable).
-            if (!STATE.settings.panelCollapsed) {
-                requestAnimationFrame(() => clampPanelIntoView(panel));
-            }
             saveSettings();
+            // wait for the expanded size before clamping it
+            requestAnimationFrame(() => applyPanelPosition(panel, STATE.settings.panelCollapsed));
         };
+        minimizeButton.onclick = toggleMinimize;
+        collapsedMinimizeButton.onclick = toggleMinimize;
 
-        makeDraggable(panel, panel.querySelector("#mf-ocr-header"), panel.querySelector("#mf-ocr-min"));
+        makeDraggable(panel, panel.querySelector("#mf-ocr-header"), collapsedMinimizeButton);
+        makeDraggable(panel, settingsHeading, minimizeButton);
 
         refreshInspector();
     }
 
-    // Position the panel from saved coords (left/top), falling back to the CSS
-    // default (right/bottom) the first time.
-    function applyPanelPosition(panel) {
-        if (STATE.settings.panelX == null || STATE.settings.panelY == null) return;
-        panel.style.left = `${STATE.settings.panelX}px`;
-        panel.style.top = `${STATE.settings.panelY}px`;
-        panel.style.right = "auto";
-        panel.style.bottom = "auto";
+    function positionKeysFor(collapsed) {
+        return collapsed ? { x: "panelMinX", y: "panelMinY" } : { x: "panelX", y: "panelY" };
     }
 
-    // Force the panel fully inside the viewport using the same min/max math as
-    // dragging, and switch it to left/top anchoring. Used after un-minimizing so
-    // a panel that grew past a screen edge snaps back instead of clipping off the
-    // page. Persists the corrected position.
+    function fitsViewport(x, y, w, h) {
+        return x >= 0 && y >= 0 &&
+            x <= Math.max(0, innerWidth - w) &&
+            y <= Math.max(0, innerHeight - h);
+    }
+
+    function savePanelPosition(panel, collapsed) {
+        const r = panel.getBoundingClientRect();
+        const keys = positionKeysFor(collapsed);
+        STATE.settings[keys.x] = Math.round(Math.max(0, r.left));
+        STATE.settings[keys.y] = Math.round(Math.max(0, r.top));
+        saveSettings();
+    }
+
+    function applyPanelPosition(panel, collapsed) {
+        const keys = positionKeysFor(collapsed);
+        const x = STATE.settings[keys.x];
+        const y = STATE.settings[keys.y];
+        if (x != null && y != null && fitsViewport(x, y, panel.offsetWidth, panel.offsetHeight)) {
+            panel.style.left = `${x}px`;
+            panel.style.top = `${y}px`;
+            panel.style.right = "auto";
+            panel.style.bottom = "auto";
+        } else {
+            panel.style.left = "auto";
+            panel.style.top = "auto";
+            panel.style.right = "14px";
+            panel.style.bottom = "14px";
+        }
+    }
+
+    // clamp restored panels after their size changes
     function clampPanelIntoView(panel) {
         const maxX = Math.max(0, innerWidth - panel.offsetWidth);
         const maxY = Math.max(0, innerHeight - panel.offsetHeight);
         let left = parseInt(panel.style.left, 10);
         let top = parseInt(panel.style.top, 10);
         if (Number.isNaN(left) || Number.isNaN(top)) {
-            const r = panel.getBoundingClientRect(); // default (right/bottom) anchor
+            const r = panel.getBoundingClientRect();
             left = r.left; top = r.top;
         }
         left = Math.min(maxX, Math.max(0, left));
@@ -864,13 +833,12 @@
         panel.style.top = `${top}px`;
         panel.style.right = "auto";
         panel.style.bottom = "auto";
-        STATE.settings.panelX = left;
-        STATE.settings.panelY = top;
+        const keys = positionKeysFor(panel.classList.contains("collapsed"));
+        STATE.settings[keys.x] = left;
+        STATE.settings[keys.y] = top;
         saveSettings();
     }
 
-    // Drag the panel by its header. `ignore` is the minimize button (so clicking
-    // it doesn't start a drag).
     function makeDraggable(panel, handle, ignore) {
         let startX = 0, startY = 0, baseLeft = 0, baseTop = 0, dragging = false;
         handle.addEventListener("pointerdown", (e) => {
@@ -879,7 +847,6 @@
             const r = panel.getBoundingClientRect();
             baseLeft = r.left; baseTop = r.top;
             startX = e.clientX; startY = e.clientY;
-            // Switch to left/top positioning so dragging is absolute.
             panel.style.left = `${baseLeft}px`;
             panel.style.top = `${baseTop}px`;
             panel.style.right = "auto";
@@ -899,23 +866,23 @@
         const end = () => {
             if (!dragging) return;
             dragging = false;
-            STATE.settings.panelX = parseInt(panel.style.left, 10);
-            STATE.settings.panelY = parseInt(panel.style.top, 10);
-            saveSettings();
+            savePanelPosition(panel, panel.classList.contains("collapsed"));
         };
         handle.addEventListener("pointerup", end);
         handle.addEventListener("pointercancel", end);
     }
 
     function boot() {
-        if (!hostAllowed()) return; // not a whitelisted host → no GUI, fully dormant
+        if (!hostAllowed()) return;
         buildPanel();
-        reflectLanguageStatus(); // show "Idle — language is EN" immediately on non-JA chapters
+        reflectLanguageStatus();
         addEventListener("scroll", () => { repositionOverlays(); scheduleScan(); }, { passive: true });
-        addEventListener("resize", () => { repositionOverlays(); scheduleScan(); }, { passive: true });
-        // Watch only the reader content for new pages. Our panel and overlays
-        // live directly under <body>, outside #page-wrapper, so they can't
-        // re-trigger us. The closest() guard is a belt-and-suspenders backup.
+        addEventListener("resize", () => {
+            repositionOverlays(); scheduleScan();
+            const panel = document.querySelector("#mf-ocr-panel");
+            if (panel) applyPanelPosition(panel, STATE.settings.panelCollapsed);
+        }, { passive: true });
+        // observe reader content only; panel changes must not trigger scans
         const watchTarget = document.querySelector("#page-wrapper") || document.querySelector("main") || document.body;
         new MutationObserver((mutations) => {
             for (const m of mutations) {

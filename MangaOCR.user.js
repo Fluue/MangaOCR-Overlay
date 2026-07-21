@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         MangaOCR
 // @namespace    local.manga-ocr
-// @version      1.6.0
+// @version      2.3.0
 // @description  Auto OCRs manga images through a local Python server and injects selectable Japanese text overlays for Yomitan. Draggable/minimizable panel + optional OCR-result cache + background read-ahead preloading.
 // @match        *://*/*
 // @grant        GM_addStyle
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_registerMenuCommand
 // @connect      127.0.0.1
 // @connect      localhost
 // @connect      *
@@ -18,49 +19,38 @@
 
     const SERVER_URL = "http://127.0.0.1:8766/ocr";
 
-    // Hardcoded host whitelist (host suffixes). These sites ALWAYS get the panel,
-    // in addition to whatever you add via the GUI. Use this when the panel is
-    // hidden on a brand-new site and you can't reach "Add current site" — or just
-    // press Ctrl+Shift+Y on the page to force-show the panel. With whitelist mode
-    // ON (default), the script is completely dormant (no panel, no scanning) on
-    // any host not covered here or in the GUI list.
+    // whitelist mode leaves other sites dormant
     const GUI_WHITELIST = [
-        // Add sites that should ALWAYS get the panel, e.g.:
+        // add hosts here
         // "example.com",
     ];
 
     const DEFAULT_SETTINGS = {
         enabled: false,
         whitelistMode: true,
+        whitelistExpanded: true,
         whitelist: [],
         orientation: "vertical",
         minHostWidth: 240,
         minHostHeight: 240,
         autoDelayMs: 600,
         overlayVisible: true,
-        // GUI persistence. panelX/Y is the expanded-panel position; panelMinX/Y
-        // is remembered separately for the collapsed (minimized) panel so
-        // minimizing always returns to where you last parked it rather than
-        // wherever the expanded panel happens to be sitting.
+        showOutlines: false,
+        // expanded and minimized positions are independent
         panelX: null,
         panelY: null,
         panelMinX: null,
         panelMinY: null,
         panelCollapsed: false,
-        // "off" | "session" (in-memory) | "persistent" (GM storage, survives restart)
         cacheMode: "session",
-        // Warm the OCR cache for the next N images (in document order) in the
-        // background after each real OCR, so scrolling/paging ahead is an
-        // instant cache hit instead of a multi-second wait. Fetches bytes
-        // ourselves via GM_xmlhttpRequest (not the <img> element), so it also
-        // works on sites (e.g. some readers) that blank/hide offscreen images to
-        // save resources — as long as the image's URL was resolved at least
-        // once while it had a real src. 0 disables preloading.
-        preloadCount: 3,
+        preloadCount: 0,
     };
 
     const CACHE_KEY = "jp_ocr_yomitan_cache";
-    const CACHE_MAX_ENTRIES = 600; // Persistent-cache entry cap
+    // invalidates persistent OCR from older script/model versions
+    const CACHE_VERSION = "2.2.0";
+    const CACHE_MAX_ENTRIES = 600;
+    const CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
     const STATE = {
         settings: loadSettings(),
@@ -72,6 +62,7 @@
         memCache: new Map(),   // short-term, in-memory only
         knownSrc: new WeakMap(),  // img element -> last resolved real (non-placeholder) src
         preloading: new Set(),    // cache keys currently being warmed in the background
+        preloadGeneration: 0,     // invalidates queued preloads when a page needs OCR
     };
 
     GM_addStyle(`
@@ -80,49 +71,87 @@
             z-index: 2147483647;
             right: 16px;
             bottom: 16px;
-            width: 285px;
-            padding: 12px;
-            color: #fff;
-            background: rgba(18, 18, 18, 0.94);
-            border-radius: 10px;
-            box-shadow: 0 8px 28px rgba(0,0,0,0.35);
+            width: 360px;
+            padding: 0;
+            color: #e8eaed;
+            background: #1b1d21;
+            border: 1px solid #3d424c;
+            border-radius: 2px;
+            box-shadow: 0 14px 36px rgba(0,0,0,0.42);
             font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
             font-size: 13px;
             line-height: 1.35;
         }
 
         #jp-ocr-yomitan-header {
-            display: flex;
+            display: none;
             align-items: center;
             justify-content: space-between;
             gap: 8px;
-            margin-bottom: 8px;
+            margin: 0;
+            padding: 11px 12px;
+            background: #25282e;
+            border-bottom: 1px solid #3d424c;
             cursor: move;
             user-select: none;
             -webkit-user-select: none;
+        }
+
+        #jp-ocr-yomitan-panel.collapsed #jp-ocr-yomitan-header {
+            display: flex;
         }
 
         #jp-ocr-yomitan-header .jp-ocr-title {
             font-weight: 700;
         }
 
-        #jp-ocr-yomitan-min {
+        #jp-ocr-yomitan-min,
+        #jp-ocr-yomitan-min-collapsed {
             width: auto !important;
             margin: 0 !important;
-            padding: 2px 9px !important;
-            background: #333 !important;
-            border-color: #555 !important;
+            padding: 2px 8px !important;
+            background: #343942 !important;
+            border-color: #4a5361 !important;
             line-height: 1;
             font-size: 15px;
         }
 
         #jp-ocr-yomitan-panel.collapsed {
             width: auto;
-            padding-bottom: 12px;
         }
 
         #jp-ocr-yomitan-panel.collapsed #jp-ocr-yomitan-body {
             display: none;
+        }
+
+        #jp-ocr-yomitan-panel.collapsed #jp-ocr-yomitan-status {
+            display: none;
+        }
+
+        #jp-ocr-yomitan-body {
+            padding: 12px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-section + .jp-ocr-section {
+            margin-top: 12px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-section-title {
+            margin: 0 0 7px;
+            color: #a1a1aa;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: .08em;
+            text-transform: uppercase;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-settings-heading {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            cursor: move;
+            user-select: none;
+            -webkit-user-select: none;
         }
 
         #jp-ocr-yomitan-panel button,
@@ -131,31 +160,31 @@
         #jp-ocr-yomitan-panel textarea {
             width: 100%;
             box-sizing: border-box;
-            margin-top: 7px;
-            padding: 7px;
-            border-radius: 6px;
-            border: 1px solid #555;
-            background: #222;
-            color: #fff;
-            font-size: 13px;
+            margin-top: 0;
+            padding: 6px 8px;
+            border-radius: 8px;
+            border: 1px solid #454c58;
+            background: #252a31;
+            color: #e8eaed;
+            font-size: 12px;
         }
 
         #jp-ocr-yomitan-panel button {
             cursor: pointer;
-            background: #2d5bd1;
-            border-color: #4771df;
+            background: #385dca;
+            border-color: #5476dc;
         }
 
         #jp-ocr-yomitan-panel button.secondary {
-            background: #333;
-            border-color: #555;
+            background: #343941;
+            border-color: #4b5360;
         }
 
         #jp-ocr-yomitan-panel label {
             display: flex;
             gap: 8px;
             align-items: center;
-            margin-top: 8px;
+            margin-top: 0;
         }
 
         #jp-ocr-yomitan-panel label input {
@@ -164,14 +193,131 @@
         }
 
         #jp-ocr-yomitan-status {
-            margin-top: 8px;
-            color: #ddd;
+            border-top: 1px solid #3d424c;
+            background: rgba(9, 9, 11, .6);
             min-height: 18px;
+            padding: 8px 12px;
+            color: #d4d4d8;
+            font-size: 11px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-field-label {
+            display: block;
+            margin: 0 0 3px;
+            color: #d4d4d8;
+            font-size: 11px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-help {
+            margin: 1px 0 0;
+            color: #a1a1aa;
+            font-size: 10px;
+            line-height: 1.45;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 7px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-card {
+            border: 1px solid #454c58;
+            border-radius: 8px;
+            background: rgba(37, 42, 49, .65);
+            padding: 8px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-whitelist-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-whitelist-disclosure {
+            display: inline-flex;
+            width: auto;
+            flex: 1;
+            align-items: center;
+            gap: 5px;
+            padding: 3px 0;
+            border: 0;
+            background: transparent;
+            color: #e8eaed;
+            text-align: left;
+            font-weight: 600;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-whitelist-disclosure:hover {
+            background: transparent;
+            color: #fff;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-disclosure-indicator {
+            color: #a1a1aa;
+            font-size: 10px;
+            transition: transform .15s ease;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-whitelist-disclosure[aria-expanded="true"] .jp-ocr-disclosure-indicator {
+            transform: rotate(90deg);
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-whitelist-content[hidden] {
+            display: none;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-toggle-row {
+            justify-content: space-between;
+            border: 0;
+            border-radius: 6px;
+            background: transparent;
+            padding: 5px 4px;
+            cursor: pointer;
+            transition: background .15s ease;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-toggle-row:hover {
+            background: rgba(63, 70, 82, .48);
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-preload-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin-top: 4px;
+            color: #d4d4d8;
+            font-size: 12px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-preload-row input {
+            width: 56px;
+            padding: 4px;
+            text-align: center;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-action-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 7px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-action-grid button + button {
+            margin-top: 5px;
+        }
+
+        #jp-ocr-yomitan-panel button.danger {
+            border-color: rgba(190, 24, 93, .55);
+            background: rgba(136, 19, 55, .2);
+            color: #fda4af;
         }
 
         .jp-ocr-yomitan-layer {
             position: absolute;
-            z-index: 2147483000;
+            z-index: 10;
             pointer-events: none;
         }
 
@@ -185,13 +331,13 @@
             pointer-events: auto;
             user-select: text;
             -webkit-user-select: text;
-            color: rgba(0, 0, 0, 0.01);
-            background: rgba(255, 255, 255, 0.01);
-            border: 1px dashed rgba(60, 120, 255, 0.35);
+            color: transparent;
+            background: transparent;
+            border: 0;
             overflow: visible;
             white-space: pre;
             font-family: "Noto Sans JP", "Yu Gothic", "Meiryo", sans-serif;
-            line-height: 1.1;
+            line-height: 1;
             writing-mode: vertical-rl;
             text-orientation: upright;
         }
@@ -201,11 +347,16 @@
             text-orientation: mixed;
         }
 
+        .jp-ocr-yomitan-layer.show-outlines .jp-ocr-yomitan-text {
+            outline: 1px dashed rgba(88, 145, 255, 0.65);
+            outline-offset: -1px;
+        }
+
         .jp-ocr-yomitan-text:hover {
             color: #000;
             background: rgba(255, 255, 210, 0.92);
-            border: 1px solid rgba(60, 120, 255, 0.9);
-            z-index: 2147483500;
+            border: 0;
+            z-index: 11;
             padding: 2px;
             min-width: max-content;
             min-height: max-content;
@@ -226,28 +377,22 @@
         GM_setValue("jp_ocr_yomitan_settings", JSON.stringify(STATE.settings));
     }
 
-    // ---- OCR-result cache (keyed by image URL) ----------------------------
-    // "session"   = in-memory Map only; gone when the tab closes/reloads.
-    // "persistent"= also mirrored to GM storage so revisiting a page later
-    //               (even after a browser restart) skips fetch + OCR.
     function cacheKeyFor(src) {
-        return src && !src.startsWith("data:") ? src.split("#")[0] : null;
+        return src && !src.startsWith("data:") ? `${CACHE_VERSION}:${src.split("#")[0]}` : null;
     }
 
-    // Lazy-loading placeholders we must NOT treat as the real page image.
-    // mod_pagespeed (e.g. some readers) swaps a "lzloader"/blank gif into src and
-    // keeps the real CDN URL in data-pagespeed-lazy-src until the panel scrolls
-    // into view; other lazyloaders use data-src / data-original / etc.
+    function sourceUrlForCacheKey(key) {
+        const prefix = `${CACHE_VERSION}:`;
+        return key && key.startsWith(prefix) ? key.slice(prefix.length) : key;
+    }
+
+    // lazy-load placeholders are not page images
     const PLACEHOLDER_SRC_RE = /lzloader|lazyload|(?:blank|spacer|loader|loading|1x1)\.(?:gif|png)|placeholder/i;
     const LAZY_SRC_ATTRS = [
         "data-pagespeed-lazy-src", "data-src", "data-original",
         "data-lazy-src", "data-lazy", "data-url", "data-echo",
     ];
 
-    // Best real image URL for an <img>: prefer the first http(s) candidate that
-    // isn't a known lazy-load placeholder, checking the live src first (once the
-    // lazyloader swaps the real URL in) and then the lazy data-* attributes.
-    // Falls back to any non-empty candidate so behaviour is unchanged elsewhere.
     function resolveImageSrc(img) {
         const candidates = [img.currentSrc, img.src];
         for (const attr of LAZY_SRC_ATTRS) candidates.push(img.getAttribute(attr));
@@ -257,10 +402,7 @@
         return candidates.find(Boolean) || "";
     }
 
-    // Same as resolveImageSrc, but also remembers the last real URL seen for
-    // this element. Some sites (e.g. some readers) blank/hide an <img> once it
-    // scrolls offscreen to save resources, which would otherwise make the URL
-    // unrecoverable for background preloading once it's no longer visible.
+    // some readers clear offscreen image URLs
     function resolveAndRememberSrc(img) {
         const src = resolveImageSrc(img);
         if (src && !src.startsWith("data:") && !PLACEHOLDER_SRC_RE.test(src)) {
@@ -269,15 +411,23 @@
         }
         return STATE.knownSrc.get(img) || src;
     }
-    function loadPersistentCache() {
-        try { return JSON.parse(GM_getValue(CACHE_KEY, "{}")) || {}; } catch { return {}; }
+    function emptyPersistentCache() {
+        return { version: CACHE_VERSION, entries: {} };
     }
-    function savePersistentCache(obj) { GM_setValue(CACHE_KEY, JSON.stringify(obj)); }
+    function loadPersistentCache() {
+        try {
+            const store = JSON.parse(GM_getValue(CACHE_KEY, "{}"));
+            return store && store.version === CACHE_VERSION && store.entries
+                ? store
+                : emptyPersistentCache();
+        } catch { return emptyPersistentCache(); }
+    }
+    function savePersistentCache(store) { GM_setValue(CACHE_KEY, JSON.stringify(store)); }
     function cacheGet(key) {
         if (!key || STATE.settings.cacheMode === "off") return null;
         if (STATE.memCache.has(key)) return STATE.memCache.get(key);
         if (STATE.settings.cacheMode === "persistent") {
-            const hit = loadPersistentCache()[key];
+            const hit = loadPersistentCache().entries[key];
             if (hit && hit.r) { STATE.memCache.set(key, hit.r); return hit.r; }
         }
         return null;
@@ -286,32 +436,27 @@
         if (!key || STATE.settings.cacheMode === "off") return;
         STATE.memCache.set(key, result);
         if (STATE.settings.cacheMode === "persistent") {
-            const store = loadPersistentCache();
-            store[key] = { t: Date.now(), r: result };
-            const keys = Object.keys(store);
-            if (keys.length > CACHE_MAX_ENTRIES) { // Evict oldest write
-                keys.sort((a, b) => (store[a].t || 0) - (store[b].t || 0));
-                for (let i = 0; i < keys.length - CACHE_MAX_ENTRIES; i++) delete store[keys[i]];
+            const cache = loadPersistentCache();
+            const entries = cache.entries;
+            entries[key] = { t: Date.now(), r: result };
+            const oldestFirst = () => Object.keys(entries)
+                .sort((a, b) => (entries[a].t || 0) - (entries[b].t || 0));
+            let keys = oldestFirst();
+            while (keys.length > CACHE_MAX_ENTRIES || new TextEncoder().encode(JSON.stringify(cache)).byteLength > CACHE_MAX_BYTES) {
+                delete entries[keys.shift()];
+                keys = oldestFirst();
             }
-            savePersistentCache(store);
+            savePersistentCache(cache);
         }
     }
     function clearCache() {
         const n = STATE.memCache.size;
         STATE.memCache.clear();
-        savePersistentCache({});
+        savePersistentCache(emptyPersistentCache());
         return n;
     }
 
-    // ---- Read-ahead preloading ---------------------------------------------
-    // After OCRing a visible image, warm the cache for the next N images in
-    // document order in the background, so scrolling/paging ahead lands on a
-    // cache hit instead of a multi-second wait. We fetch the bytes ourselves
-    // via GM_xmlhttpRequest (same as the main pipeline) rather than relying on
-    // the live <img>, so this keeps working even on sites that blank/hide
-    // offscreen images to save resources — as long as resolveAndRememberSrc
-    // saw a real URL for that image at some point (e.g. while it briefly
-    // scrolled through view, or was rendered ahead of time by the site).
+    // fetch directly: some readers clear offscreen image URLs
     function nextPreloadKeys(fromImg) {
         const n = STATE.settings.preloadCount | 0;
         if (n <= 0 || STATE.settings.cacheMode === "off") return [];
@@ -329,12 +474,17 @@
         return keys;
     }
 
-    async function preloadOne(key) {
+    function cancelQueuedPreloads() {
+        STATE.preloadGeneration += 1;
+    }
+
+    async function preloadOne(key, generation) {
         try {
             await acquireRequestSlot(true);
+            if (generation !== STATE.preloadGeneration) { releaseRequestSlot(); return; }
             if (cacheGet(key)) { releaseRequestSlot(); return; }
             try {
-                const blob = await fetchImageAsBlob(key);
+                const blob = await fetchImageAsBlob(sourceUrlForCacheKey(key));
                 const result = await sendImageToOcrServer(blob);
                 if (result && result.ok) cacheSet(key, result);
             } finally {
@@ -347,25 +497,22 @@
 
     function preloadAhead(img) {
         if (!STATE.settings.enabled) return;
+        const generation = STATE.preloadGeneration;
         for (const key of nextPreloadKeys(img)) {
             if (cacheGet(key) || STATE.preloading.has(key)) continue;
             STATE.preloading.add(key);
-            preloadOne(key).finally(() => STATE.preloading.delete(key));
+            preloadOne(key, generation).finally(() => STATE.preloading.delete(key));
         }
     }
 
-    // Auto-mode work filter: OCR an image we've never touched, OR one whose
-    // source URL changed (the page reused this <img> for the next page — its old
-    // overlay is now stale). Done/error images with an unchanged src are skipped.
+    // a reused image element needs fresh OCR
     function needsImgOcr(img, src) {
         if (!img.getAttribute("data-jp-ocr-state")) return true;
         const key = cacheKeyFor(src);
         return key != null && img.dataset.jpOcrSrc !== key;
     }
 
-    // Remove overlays whose source image is gone (navigated away) or has
-    // collapsed to zero size (hidden by the reader). Clearing the image's OCR
-    // state lets it re-OCR (instantly, from cache) if shown again.
+    // allow cached OCR when a hidden image returns
     function pruneOrphanOverlays() {
         document.querySelectorAll(".jp-ocr-yomitan-layer").forEach((layer) => {
             const img = document.querySelector(`img[data-jp-ocr-image-id="${CSS.escape(layer.dataset.sourceImageId)}"]`);
@@ -382,8 +529,6 @@
         return window.location.hostname;
     }
 
-    // The effective whitelist is the hardcoded GUI_WHITELIST plus whatever the
-    // user added through the panel, de-duplicated.
     function effectiveWhitelist() {
         return [...new Set([...GUI_WHITELIST, ...STATE.settings.whitelist])]
             .map((s) => String(s).trim().toLowerCase())
@@ -418,64 +563,80 @@
             </div>
 
             <div id="jp-ocr-yomitan-body">
-                <label>
-                    <input id="jp-ocr-enabled" type="checkbox">
-                    Enabled
-                </label>
+                <section class="jp-ocr-section">
+                    <h2 class="jp-ocr-section-title">OCR settings</h2>
+                    <label class="jp-ocr-toggle-row"><span>Auto-OCR new images</span><input id="jp-ocr-enabled" type="checkbox"></label>
+                    <label class="jp-ocr-toggle-row" style="margin-top:4px"><span>Show text-box outlines</span><input id="jp-ocr-outlines" type="checkbox"></label>
+                    <div class="jp-ocr-grid" style="margin-top:7px">
+                        <label><span class="jp-ocr-field-label">Text orientation</span><select id="jp-ocr-orientation"><option value="vertical">Vertical text</option><option value="horizontal">Horizontal text</option></select></label>
+                        <label><span class="jp-ocr-field-label">OCR result cache</span><select id="jp-ocr-cache" title="Cache OCR results to skip re-processing images"><option value="off">Disabled</option><option value="session">Session only</option><option value="persistent">Persistent</option></select></label>
+                    </div>
+                    <label class="jp-ocr-preload-row" style="margin-top:7px">Preload next <input id="jp-ocr-preload" type="number" min="0" max="20" step="1"> images</label>
+                </section>
 
-                <label>
-                    <input id="jp-ocr-whitelist-mode" type="checkbox">
-                    Whitelist mode
-                </label>
+                <section class="jp-ocr-section jp-ocr-card">
+                    <div class="jp-ocr-whitelist-header">
+                        <button id="jp-ocr-whitelist-collapse" class="jp-ocr-whitelist-disclosure" type="button" aria-controls="jp-ocr-whitelist-content" aria-expanded="true"><span class="jp-ocr-disclosure-indicator">&#9656;</span><span>Whitelist mode</span></button>
+                        <label class="jp-ocr-toggle-row" style="padding:3px 4px"><span class="jp-ocr-help">Enable</span><input id="jp-ocr-whitelist-mode" type="checkbox" aria-label="Enable whitelist mode"></label>
+                    </div>
+                    <div id="jp-ocr-whitelist-content" class="jp-ocr-whitelist-content">
+                        <p class="jp-ocr-help">Only activate MangaOCR on listed sites.</p>
+                        <label style="display:block;margin-top:6px"><span class="jp-ocr-field-label">Allowed sites</span><textarea id="jp-ocr-whitelist" rows="2" spellcheck="false" placeholder="example.com&#10;reader.example.net"></textarea></label>
+                        <button id="jp-ocr-add-site" class="secondary" style="margin-top:5px">Add current site</button>
+                    </div>
+                </section>
 
-                <select id="jp-ocr-orientation">
-                    <option value="vertical">Vertical text (most manga)</option>
-                    <option value="horizontal">Horizontal text</option>
-                </select>
+                <section class="jp-ocr-section"><button id="jp-ocr-run-now">OCR visible images now</button></section>
 
-                <select id="jp-ocr-cache" title="Cache OCR results to skip re-processing images">
-                    <option value="off">Cache: off</option>
-                    <option value="session">Cache: session (this tab)</option>
-                    <option value="persistent">Cache: persistent (saved)</option>
-                </select>
-
-                <label title="Warm the cache for upcoming images (in document order) in the background so scrolling/paging ahead is instant. Needs cache on. 0 = off.">
-                    Preload next <input id="jp-ocr-preload" type="number" min="0" max="20" step="1" style="width:56px"> image(s)
-                </label>
-
-                <textarea id="jp-ocr-whitelist" rows="4" spellcheck="false" placeholder="example.com&#10;raw-site.net"></textarea>
-
-                <button id="jp-ocr-add-site">Add current site</button>
-                <button id="jp-ocr-test-server" class="secondary">Test server connection</button>
-                <button id="jp-ocr-run-now">OCR visible images now</button>
-                <button id="jp-ocr-toggle-overlays" class="secondary">Hide/show overlays</button>
-                <button id="jp-ocr-clear" class="secondary">Clear page OCR</button>
-                <button id="jp-ocr-clear-cache" class="secondary">Clear OCR cache</button>
-
-                <div id="jp-ocr-yomitan-status"></div>
+                <section class="jp-ocr-section jp-ocr-action-grid">
+                    <div><h2 class="jp-ocr-section-title">Overlays</h2><button id="jp-ocr-toggle-overlays" class="secondary">Hide/show overlays</button><button id="jp-ocr-clear" class="secondary">Clear page OCR</button></div>
+                    <div><h2 class="jp-ocr-section-title">Support &amp; cache</h2><button id="jp-ocr-test-server" class="secondary">Test server</button><button id="jp-ocr-clear-cache" class="danger">Clear OCR cache</button></div>
+                </section>
             </div>
+            <div id="jp-ocr-yomitan-status">Ready.</div>
         `;
 
         document.body.appendChild(panel);
 
-        // Collapsed class must be applied before measuring/positioning so the
-        // (auto) collapsed width/height is what gets clamped against.
+        // measure after the collapsed size is applied
         panel.classList.toggle("collapsed", STATE.settings.panelCollapsed);
         applyPanelPosition(panel, STATE.settings.panelCollapsed);
 
         const enabled      = panel.querySelector("#jp-ocr-enabled");
+        const settingsHeading = panel.querySelector(".jp-ocr-section-title");
+        const minimizeButton = panel.querySelector("#jp-ocr-yomitan-min");
+        const collapsedMinimizeButton = minimizeButton.cloneNode(true);
+        collapsedMinimizeButton.id = "jp-ocr-yomitan-min-collapsed";
+        panel.querySelector("#jp-ocr-yomitan-header").appendChild(collapsedMinimizeButton);
+        settingsHeading.classList.add("jp-ocr-settings-heading");
+        settingsHeading.appendChild(minimizeButton);
+        const outlines     = panel.querySelector("#jp-ocr-outlines");
         const whitelistMode = panel.querySelector("#jp-ocr-whitelist-mode");
+        const whitelistDisclosure = panel.querySelector("#jp-ocr-whitelist-collapse");
+        const whitelistContent = panel.querySelector("#jp-ocr-whitelist-content");
         const orientation  = panel.querySelector("#jp-ocr-orientation");
         const cache        = panel.querySelector("#jp-ocr-cache");
         const preload      = panel.querySelector("#jp-ocr-preload");
         const whitelist    = panel.querySelector("#jp-ocr-whitelist");
 
         enabled.checked       = STATE.settings.enabled;
+        outlines.checked      = STATE.settings.showOutlines;
         whitelistMode.checked = STATE.settings.whitelistMode;
         orientation.value     = STATE.settings.orientation;
         cache.value           = STATE.settings.cacheMode;
         preload.value         = STATE.settings.preloadCount;
         whitelist.value       = STATE.settings.whitelist.join("\n");
+
+        const setWhitelistExpanded = (expanded, persist = true) => {
+            STATE.settings.whitelistExpanded = expanded;
+            whitelistContent.hidden = !expanded;
+            whitelistDisclosure.setAttribute("aria-expanded", String(expanded));
+            if (persist) saveSettings();
+        };
+        setWhitelistExpanded(STATE.settings.whitelistExpanded, false);
+        whitelistDisclosure.addEventListener("click", () => {
+            setWhitelistExpanded(!STATE.settings.whitelistExpanded);
+        });
 
         cache.addEventListener("change", () => {
             STATE.settings.cacheMode = cache.value;
@@ -487,26 +648,28 @@
             const n = Math.max(0, Math.min(20, parseInt(preload.value, 10) || 0));
             STATE.settings.preloadCount = n;
             preload.value = n;
+            if (n === 0) cancelQueuedPreloads();
             saveSettings();
             setStatus(n ? `Preloading next ${n} image(s).` : "Preload off.");
         });
 
-        panel.querySelector("#jp-ocr-yomitan-min").addEventListener("click", () => {
+        const toggleMinimize = () => {
             STATE.settings.panelCollapsed = !STATE.settings.panelCollapsed;
             panel.classList.toggle("collapsed", STATE.settings.panelCollapsed);
             saveSettings();
-            // Jump to wherever this state (minimized vs. expanded) was last
-            // parked, rather than leaving the panel at the other state's spot.
-            // Next frame so the just-toggled size is measurable.
+            // wait for the new size before positioning
             requestAnimationFrame(() => applyPanelPosition(panel, STATE.settings.panelCollapsed));
-        });
+        };
+        minimizeButton.addEventListener("click", toggleMinimize);
+        collapsedMinimizeButton.addEventListener("click", toggleMinimize);
 
         panel.querySelector("#jp-ocr-clear-cache").addEventListener("click", () => {
             const n = clearCache();
             setStatus(`Cache cleared (${n} in memory).`);
         });
 
-        makeDraggable(panel, panel.querySelector("#jp-ocr-yomitan-header"), panel.querySelector("#jp-ocr-yomitan-min"));
+        makeDraggable(panel, panel.querySelector("#jp-ocr-yomitan-header"), collapsedMinimizeButton);
+        makeDraggable(panel, settingsHeading, minimizeButton);
 
         enabled.addEventListener("change", () => {
             STATE.settings.enabled = enabled.checked;
@@ -515,8 +678,17 @@
             refreshStatus();
         });
 
+        outlines.addEventListener("change", () => {
+            STATE.settings.showOutlines = outlines.checked;
+            saveSettings();
+            document.querySelectorAll(".jp-ocr-yomitan-layer").forEach((layer) => {
+                layer.classList.toggle("show-outlines", STATE.settings.showOutlines);
+            });
+        });
+
         whitelistMode.addEventListener("change", () => {
             STATE.settings.whitelistMode = whitelistMode.checked;
+            if (!whitelistMode.checked) setWhitelistExpanded(false, false);
             saveSettings();
             scheduleScan();
             refreshStatus();
@@ -593,8 +765,6 @@
         refreshStatus();
     }
 
-    // Which saved-position settings keys apply for a given collapsed state —
-    // minimized and expanded are remembered independently.
     function positionKeysFor(collapsed) {
         return collapsed ? { x: "panelMinX", y: "panelMinY" } : { x: "panelX", y: "panelY" };
     }
@@ -605,11 +775,7 @@
             y <= Math.max(0, window.innerHeight - h);
     }
 
-    // Position the panel from its saved coords for the given collapsed state.
-    // Falls back to the CSS default (bottom-right corner) when never
-    // positioned before, or when the remembered spot no longer fits the
-    // current viewport (window resized/zoomed, different monitor, etc.) —
-    // otherwise the panel could end up permanently off-screen.
+    // discard positions that no longer fit the viewport
     function applyPanelPosition(panel, collapsed) {
         const { x: xKey, y: yKey } = positionKeysFor(collapsed);
         const x = STATE.settings[xKey];
@@ -630,8 +796,6 @@
         }
     }
 
-    // Drag the panel by its header. `ignore` is the minimize button (so clicking
-    // it doesn't start a drag).
     function makeDraggable(panel, handle, ignore) {
         let startX = 0, startY = 0, baseLeft = 0, baseTop = 0, dragging = false;
         handle.addEventListener("pointerdown", (e) => {
@@ -694,9 +858,7 @@
         STATE.scanTimer = setTimeout(() => scanVisibleImages(false), STATE.settings.autoDelayMs);
     }
 
-    // Walk up from an img element to find the nearest ancestor that is large
-    // enough to be the visible page container (for sites that hide the <img>
-    // and display it via a wrapper div instead).
+    // some readers render the page through an image wrapper
     function findHostElement(img) {
         let rect = img.getBoundingClientRect();
         if (rect.width >= STATE.settings.minHostWidth && rect.height >= STATE.settings.minHostHeight) {
@@ -715,27 +877,26 @@
         return null;
     }
 
-    // Calculate where the image is actually rendered within its host element.
-    // Assumes the reader uses contain-style scaling (most manga readers do).
+    // parent padding shifts overlays; account for contain letterboxing
     function getImageDisplayRect(img, hostRect) {
-        if (!img.naturalWidth || !img.naturalHeight) return hostRect;
+        const imageRect = img.getBoundingClientRect();
+        const box = imageRect.width > 0 && imageRect.height > 0 ? imageRect : hostRect;
+        if (!img.naturalWidth || !img.naturalHeight) return box;
 
         const imgAspect  = img.naturalWidth / img.naturalHeight;
-        const hostAspect = hostRect.width / hostRect.height;
+        const hostAspect = box.width / box.height;
 
         let displayW, displayH, displayX, displayY;
         if (imgAspect < hostAspect) {
-            // Portrait image in a wider host — letterboxed on sides.
-            displayH = hostRect.height;
-            displayW = hostRect.height * imgAspect;
-            displayX = hostRect.left + (hostRect.width - displayW) / 2;
-            displayY = hostRect.top;
+            displayH = box.height;
+            displayW = box.height * imgAspect;
+            displayX = box.left + (box.width - displayW) / 2;
+            displayY = box.top;
         } else {
-            // Landscape image in a taller host — letterboxed top/bottom.
-            displayW = hostRect.width;
-            displayH = hostRect.width / imgAspect;
-            displayX = hostRect.left;
-            displayY = hostRect.top + (hostRect.height - displayH) / 2;
+            displayW = box.width;
+            displayH = box.width / imgAspect;
+            displayX = box.left;
+            displayY = box.top + (box.height - displayH) / 2;
         }
 
         return { left: displayX, top: displayY, width: displayW, height: displayH };
@@ -791,8 +952,6 @@
         if (!STATE.settings.enabled && !force) return;
         if (!force && !isCurrentSiteAllowed()) return;
 
-        // Drop overlays left behind by images the page swapped out/hidden
-        // (e.g. after navigating to the next page) before drawing anything new.
         pruneOrphanOverlays();
 
         const candidates = getVisibleImageCandidates(force);
@@ -810,6 +969,7 @@
 
         console.log(`[JP OCR] processing: ${src}`);
         img.setAttribute("data-jp-ocr-state", "processing");
+        cancelQueuedPreloads();
         await acquireRequestSlot(false);
 
         try {
@@ -916,6 +1076,7 @@
         layer.className = "jp-ocr-yomitan-layer";
         layer.dataset.sourceImageId = getImageId(img);
         layer.classList.toggle("hidden", !STATE.settings.overlayVisible);
+        layer.classList.toggle("show-outlines", STATE.settings.showOutlines);
 
         layer.style.left   = `${displayRect.left + window.scrollX}px`;
         layer.style.top    = `${displayRect.top  + window.scrollY}px`;
@@ -950,11 +1111,12 @@
             node.style.width  = `${w}px`;
             node.style.height = `${h}px`;
 
-            const fontSize = isVertical
-                ? Math.max(12, Math.min(32, w * 0.85))
-                : Math.max(12, Math.min(30, h * 0.8));
+            // mokuro font size is in source-image pixels
+            const fontScale = (scaleX + scaleY) / 2;
+            const estimate = isVertical ? w * 0.85 : h * 0.8;
+            const fontSize = item.font_size > 0 ? item.font_size * fontScale : estimate;
 
-            node.style.fontSize = `${fontSize}px`;
+            node.style.fontSize = `${Math.max(1, fontSize)}px`;
             layer.appendChild(node);
         }
 
@@ -1017,8 +1179,6 @@
 
     let _activated = false;
 
-    // Build the panel + wire up scanning. Idempotent. Called automatically on
-    // whitelisted sites, or on demand via the Ctrl+Shift+Y force-show hotkey.
     function activate() {
         if (_activated) return;
         _activated = true;
@@ -1058,9 +1218,8 @@
     }
 
     function boot() {
-        // Force-show hotkey is ALWAYS available, even on a non-whitelisted site,
-        // so you can bring up the panel and "Add current site" without editing the
-        // script (otherwise the whitelist would be a chicken-and-egg trap).
+        GM_registerMenuCommand("MangaOCR: open panel on this site", activate);
+        // allow adding a new host while the normal UI is dormant
         document.addEventListener("keydown", (event) => {
             if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "y") {
                 event.preventDefault();

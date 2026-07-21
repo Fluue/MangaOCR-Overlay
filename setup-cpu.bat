@@ -35,8 +35,15 @@ echo Using interpreter: %PY%
 
 REM --- Create the venv (skip if it already exists) ---------------------------
 if exist ".venv\Scripts\python.exe" (
-    echo .venv already exists -- reusing it.
-) else (
+    findstr /C:"%CD%\.venv" ".venv\pyvenv.cfg" >nul 2>&1
+    if errorlevel 1 (
+        echo .venv belongs to a previous folder location -- rebuilding it here.
+        rmdir /s /q ".venv"
+    ) else (
+        echo .venv already exists -- reusing it.
+    )
+)
+if not exist ".venv\Scripts\python.exe" (
     echo Creating virtual environment in .venv ...
     %PY% -m venv .venv || (echo ERROR: failed to create venv & pause & exit /b 1)
 )

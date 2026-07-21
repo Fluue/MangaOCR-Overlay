@@ -9,11 +9,19 @@ To install and run:
     1. powershell -ExecutionPolicy Bypass -File .\setup-rocm-windows.ps1   (once)
     2. run-gpu.bat
 
+The installer leaves its window open when finished so errors are readable. Add
+`-NoPause` when running it from an existing terminal and you do not want that
+prompt.
+
+If you move this release folder, rerun the installer once. Python virtual
+environments contain absolute paths; the installer detects the old path and
+rebuilds `.venv-rocm` at the new location. Model weights are cached separately.
+
 Representative timings (batched pipeline, one busy test page; hardware: Radeon
-RX 7900 XTX + Core i7-10700Kz)
+RX 7900 XTX + Core i7-10700K)
     CPU stock mokuro     ~14,200 ms/page
     CPU batched          ~10,150 ms/page
-    GPU batched (ROCm)    ~1,807 ms/page     (~5.6x faster than CPU)
+    GPU batched (ROCm)    ~1,807 ms/page     (~5.6x vs batched CPU)
     + one-time ~31s warmup at server start (ROCm compiles kernels, then caches)
 
 -------------------------------------------------------------------------------
@@ -40,7 +48,8 @@ HOW TO USE
 Fallback: run-cpu.bat runs on CPU. It prefers the dedicated CPU env (.venv), but
 if you only built the ROCm env it reuses .venv-rocm with FORCE_CPU=1 -- so you can
 force CPU without a second install. (You can also do it by hand:
-set FORCE_CPU=1 & .venv-rocm\Scripts\python.exe ocr_server.py)
+In Command Prompt: set FORCE_CPU=1 & .venv-rocm\Scripts\python.exe ocr_server.py
+In PowerShell: $env:FORCE_CPU = "1"; & .\.venv-rocm\Scripts\python.exe ocr_server.py)
 
   PERFORMANCE WARNING: CPU mode on the ROCm env is ~10-18x SLOWER than a proper
   CPU install. AMD's ROCm torch wheel does CPU math with OpenBLAS (BLAS_INFO=open),

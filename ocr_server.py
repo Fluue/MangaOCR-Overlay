@@ -12,13 +12,11 @@ from batched_ocr import DEFAULT_OCR_BATCH_SIZE, BatchedMangaPageOcr
 
 
 HOST = "127.0.0.1"
-# Default 8766 (what both userscripts target). Override with env PORT to run a
-# second instance side by side, e.g. to test a new build against a running one.
+# userscripts target port 8766
 PORT = int(os.environ.get("PORT", "8766"))
 
-# Run manga-ocr on GPU if available. Set FORCE_CPU=1 to force CPU.
+# set FORCE_CPU=1 to disable GPU OCR
 FORCE_CPU = os.environ.get("FORCE_CPU", "0") == "1"
-# How many text-line crops to OCR per batched generate() call (see batched_ocr).
 OCR_BATCH_SIZE = DEFAULT_OCR_BATCH_SIZE
 
 
@@ -40,8 +38,7 @@ logging.basicConfig(
     format="[%(asctime)s] %(levelname)s: %(message)s",
 )
 
-# Models download on first start. batched_ocr.py keeps mokuro's detector and
-# batches OCR crops. PyTorch exposes ROCm through its CUDA API.
+# first run downloads model weights; ROCm uses PyTorch's CUDA API
 logging.info("Loading mokuro models (first run downloads weights)...")
 _page_ocr = BatchedMangaPageOcr(force_cpu=FORCE_CPU, ocr_batch_size=OCR_BATCH_SIZE)
 logging.info(
@@ -51,7 +48,7 @@ logging.info(
 
 
 def ocr_image_bytes(raw: bytes) -> dict[str, Any]:
-    """Write the upload to a temp file (mokuro reads from a path) and OCR it."""
+    # mokuro reads from a path
     fd, path = tempfile.mkstemp(suffix=".png")
     os.close(fd)
     try:
@@ -94,7 +91,6 @@ def ocr() -> Any:
 
         lines: list[OcrLine] = []
         for blk in result["blocks"]:
-            # Preserve line breaks for the overlay.
             raw_lines = [ln for ln in (s.strip() for s in blk.get("lines", [])) if ln]
             text = "\n".join(raw_lines)
             if not text:
@@ -124,7 +120,8 @@ def ocr() -> Any:
             "items": [
                 {
                     "text": line.text,
-                    "confidence": 99.0,
+                    # no calibrated per-block confidence from mokuro/manga-ocr
+                    "confidence": None,
                     "x": line.x,
                     "y": line.y,
                     "w": line.w,

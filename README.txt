@@ -25,13 +25,18 @@ Everything runs locally: image bytes go only to 127.0.0.1:8766.
 
 SETUP (short — see README.md for details)
 -----------------------------------------
-CPU:  run setup-cpu.bat once (creates .venv, installs deps), then run-cpu.bat.
+CPU:  run setup-cpu.bat once (creates .venv with Python 3.12, installs deps), then run-cpu.bat.
 GPU:  NVIDIA — run setup-cuda.bat once, then run-gpu.bat.
       AMD    — run setup-rocm-windows.ps1 once, then run-gpu.bat (see README-ROCM.txt).
       AMD on Linux/WSL2 — setup-rocm-wsl.sh (Ubuntu only, untested; see README-ROCM.txt).
 The OCR model weights (comic-text-detector ~ a few hundred MB + the manga-ocr
 model) download automatically the FIRST time the server starts. Wait for the log
 line "BatchedMangaPageOcr ready".
+
+You may move the release folder, but Python virtual environments record absolute
+paths. After moving it, rerun the matching setup script once; it detects the old
+path and rebuilds only the local .venv/.venv-cuda/.venv-rocm environment. The
+model-weight cache is separate and is not deleted.
 
 Then install ONE userscript in Tampermonkey:
   - MangaOCR.user.js       for general sites that serve plain <img> pages
@@ -51,18 +56,20 @@ ocr_server.py
                        "items":[{text,x,y,w,h,vertical,font_size,confidence}]}
     Coordinates are in the *source image's* pixel space; x,y = top-left of the
     text block, w,h = its size, text uses "\n" between detected lines.
+    confidence is currently null: mokuro/manga-ocr does not provide a calibrated
+    per-block score, and the server never filters text by confidence.
 
 batched_ocr.py
     BatchedMangaPageOcr — a subclass of mokuro's MangaPageOcr that ocr_server.py
     uses instead of the stock class. Keeps mokuro's detector + line-splitting
-    EXACTLY, but OCRs ALL of a page's line crops in one batched manga-ocr
-    generate() call instead of one-at-a-time. Stock mokuro runs batch-size-1
+    EXACTLY, but OCRs a page's line crops in batched manga-ocr generate() calls
+    instead of one-at-a-time. Stock mokuro runs batch-size-1
     sequential decodes (dozens of tiny calls per page) which starve any backend;
     batching is ~2x faster on the OCR step (~1.35x end-to-end on CPU; detector
     time is unchanged) and produces byte-identical output. Device is auto-picked
     (cpu / CUDA / AMD-ROCm — see GPU NOTES). OCR_BATCH_SIZE env overrides the
     batch (default 16; raise it on a real GPU). Crops are width-bucketed before
-    batching so short lines don't wait on long ones.
+    batching to reduce time short lines spend grouped with long ones.
 
 MangaOCR.user.js
     The general-purpose userscript (@match *://*/*). Scans document.images on any
@@ -72,9 +79,10 @@ MangaOCR.user.js
     on any non-whitelisted host — no panel, no scanning. The whitelist comes from
     two places, merged: a hardcoded GUI_WHITELIST array near the top of the script
     (edit + reload) and the GUI list ("Add current site" / the textarea). The
-    shipped GUI_WHITELIST is empty. Because a hidden panel can't be used to
-    whitelist a new site, press Ctrl+Shift+Y on any page to force-show the panel,
-    then "Add current site". Turn whitelist mode OFF to run everywhere.
+    shipped GUI_WHITELIST is empty. On a new site, use Tampermonkey's extension
+    menu command "MangaOCR: open panel on this site" (or Ctrl+Shift+Y) to
+    force-show the panel, then "Add current site". Turn whitelist mode OFF to
+    run everywhere.
 
 MangaFireOCR.user.js
     The mangafire.to-specific userscript. mangafire needs special handling
@@ -84,6 +92,8 @@ MangaFireOCR.user.js
     The panel can be dragged by its title bar and minimized (the ▁ button);
     position + collapsed state persist. It also has a "Cache:" dropdown — see
     OCR-RESULT CACHE below. Both userscripts share these panel features.
+    "Show text-box outlines" is off by default. Turn it on only to inspect OCR
+    regions; it does not alter OCR or the selectable text.
     MangaFire-only panel controls:
       - "Only Japanese (ja) chapters" (default ON): mangafire encodes the chapter
         language in the reader URL (/read/<slug>/<lang>/<chapter>, e.g. .../ja/...
@@ -91,13 +101,14 @@ MangaFireOCR.user.js
         stays dormant and the status reads "Idle — language is EN, not JA". OCRing
         an English scanlation with a Japanese-only model is pointless. Turn off to
         force-run on any language.
-      - "Preload next N page(s)" (default 3): the /ajax/read response hands the
+      - "Preload next N page(s)" (default 0/off): the /ajax/read response hands the
         script every page URL+offset for the whole chapter up front, so after
         OCRing the current page it warms the cache for the next N (fetch +
         descramble + OCR, no overlay) in the background. Flipping forward is then
-        an instant cache hit. Needs Cache != off. A queued visible-page request
-        runs before waiting preloads; an in-flight preload is not interrupted.
-        0 = off.
+        an instant cache hit. Needs Cache != off. This uses extra network and
+        OCR capacity, so turn it on only when read-ahead is worth that cost.
+        Queued preloads are cancelled when a visible page needs OCR; a preload
+        already being processed by the local server is allowed to finish.
     It also has a hardcoded GUI_WHITELIST (= ["mangafire.to"]): the @match already
     limits it to mangafire, so this is just a safety net — nothing runs unless the
     host matches. Edit it only if mangafire moves domains.
@@ -114,7 +125,7 @@ requirements.txt
     build first, then install this file.
 
 setup-cpu.bat / run-cpu.bat
-    setup-cpu.bat creates the CPU env (.venv, Python 3.10+) and installs
+    setup-cpu.bat creates the CPU env (.venv, Python 3.12) and installs
     requirements.txt. run-cpu.bat starts the server on that env.
     You don't strictly need setup-cpu.bat if you already built a GPU env: every
     torch build (CPU/CUDA/ROCm) includes full CPU support, so run-cpu.bat falls
@@ -217,14 +228,17 @@ to disk after). Your numbers will differ with hardware.
 OCR-RESULT CACHE (panel "Cache:" dropdown)
 ------------------------------------------
 OCR is the slow step, so each page's result JSON can be cached and reused, keyed
-by the image's source URL (for mangafire that's the scrambled CDN URL, which is
-stable per page). Three modes:
+by the image's source URL plus an OCR-cache version (for mangafire that's the
+scrambled CDN URL). A userscript update changes that version, so persistent
+results from an older script are not reused. Three modes:
   off         - never cache; every view re-runs the full pipeline.
   session     - in-memory only (default). Flipping back/forward between pages in
                 the same tab reuses results instantly; cleared on reload/close.
   persistent  - also written to Tampermonkey storage (GM_setValue), so re-reading
                 a chapter later (even after a browser restart) skips fetch +
-                descramble + OCR. Capped at 600 entries; oldest writes are evicted.
+                descramble + OCR. Capped at 600 entries or 12 MiB; oldest writes
+                are evicted. OCR/model changes outside a userscript update still
+                require clearing the cache.
 On a cache hit the overlay is rebuilt directly from the stored boxes (no server
 call). "Clear OCR cache" empties both tiers. If you change how a page is OCR'd
 you may want to Clear cache first. Stale overlays from a swapped-out or hidden
@@ -235,15 +249,18 @@ HOW THE OVERLAY MATH WORKS (so boxes land in the right place)
 -------------------------------------------------------------
 The server returns boxes in source-image pixels (ocr_width x ocr_height). The
 userscript figures out where the image is actually drawn on screen (letterboxed
-inside its container via displayRectFor) and scales boxes by
+inside the image element via displayRectFor) and scales boxes by
 displayWidth/ocr_width. font_size from the server is in image pixels and is
-scaled the same way. Vertical text uses CSS writing-mode: vertical-rl so "\n"
-between lines becomes columns.
+scaled the same way, so revealed text now follows the detector's measured size
+rather than a coarse box-width estimate. Vertical text uses CSS writing-mode:
+vertical-rl so "\n" between lines becomes columns. The detector returns block
+geometry, not character-level outlines, so exact per-glyph placement is not
+available.
 
 
 RESPONSIBLE USE
 ---------------
-This as a personal reading aid. Respect website's terms and copyright.
+This is a personal reading aid. Respect website's terms and copyright.
 
 
 REFERENCE / CREDITS

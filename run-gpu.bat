@@ -11,17 +11,26 @@ set "PYTHONIOENCODING=utf-8"
 if "%OCR_BATCH_SIZE%"=="" set "OCR_BATCH_SIZE=48"
 
 set "GPU_PY="
+set "GPU_ENV_FOUND="
 if exist ".venv-cuda\Scripts\python.exe" (
+    set "GPU_ENV_FOUND=1"
     ".venv-cuda\Scripts\python.exe" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" >nul 2>&1
     if not errorlevel 1 set "GPU_PY=.venv-cuda\Scripts\python.exe"
 )
 if not defined GPU_PY if exist ".venv-rocm\Scripts\python.exe" (
+    set "GPU_ENV_FOUND=1"
     ".venv-rocm\Scripts\python.exe" -c "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)" >nul 2>&1
     if not errorlevel 1 set "GPU_PY=.venv-rocm\Scripts\python.exe"
 )
 if not defined GPU_PY (
-    echo ERROR: No GPU environment found. Run setup-cuda.bat ^(NVIDIA^) or
-    echo        setup-rocm-windows.ps1 ^(AMD^) first.
+    if defined GPU_ENV_FOUND (
+        echo ERROR: A GPU environment was found, but PyTorch cannot see a GPU.
+        echo        If this release folder was moved, rerun its matching installer
+        echo        so it can rebuild the path-bound virtual environment.
+    ) else (
+        echo ERROR: No GPU environment found. Run setup-cuda.bat ^(NVIDIA^) or
+        echo        setup-rocm-windows.ps1 ^(AMD^) first.
+    )
     pause & exit /b 1
 )
 

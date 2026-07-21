@@ -1,37 +1,12 @@
 #!/usr/bin/env bash
-# =============================================================================
-# setup-rocm-wsl.sh — set up the MangaOCR server on an AMD GPU via WSL2 + ROCm.
-#
-# RUN THIS INSIDE your WSL Ubuntu distro (NOT in Windows PowerShell), after you
-# have already done the Windows-side admin steps in README-ROCM.txt:
-#     wsl --install -d Ubuntu-24.04   (admin) + reboot.
-#
-# It is idempotent-ish and stops on the first error. It will use `sudo` for the
-# system ROCm install, so it will prompt for your WSL password.
-#
-# What it does:
-#   1. installs OS prereqs
-#   2. installs the AMD WSL driver stack + ROCm runtime (amdgpu-install)
-#   3. creates a Python venv and installs AMD's ROCm PyTorch wheels
-#   4. installs the app deps (requirements.txt)
-#   5. verifies the GPU is visible to torch
-# Then you start the server with the printed command.
-# =============================================================================
+# run inside WSL after the Windows setup in README-ROCM.txt
 set -euo pipefail
 
-# ---- EDIT THESE to the current versions from the AMD docs --------------------
-# "Install Radeon software for WSL with ROCm":
-#   https://rocm.docs.amd.com/projects/radeon/en/latest/docs/install/wsl/install-radeon.html
-# "Install PyTorch for ROCm (WSL)":
-#   https://rocm.docs.amd.com/projects/radeon/en/latest/docs/install/wsl/install-pytorch.html
-# The example below matches ROCm 6.4.2 + Ubuntu 24.04 (noble) + Python 3.12.
-# IMPORTANT: the torch/vision wheel filenames carry a git hash and a cpXYZ tag
-# that MUST match your venv's Python (Ubuntu 24.04 => cp312, 22.04 => cp310).
-# Copy the exact current URLs from the install-pytorch page above.
+# update these URLs from AMD's WSL ROCm and PyTorch install guides
+# wheel Python tags must match the venv (Ubuntu 24.04: cp312; 22.04: cp310)
 AMDGPU_INSTALL_DEB_URL="https://repo.radeon.com/amdgpu-install/6.4.2.1/ubuntu/noble/amdgpu-install_6.4.60402-1_all.deb"
 TORCH_WHL_URL="https://repo.radeon.com/rocm/manylinux/rocm-rel-6.4.2/torch-2.6.0+rocm6.4.2.git76481f7c-cp312-cp312-linux_x86_64.whl"
 TORCHVISION_WHL_URL="https://repo.radeon.com/rocm/manylinux/rocm-rel-6.4.2/torchvision-0.21.0+rocm6.4.2.git4040d51f-cp312-cp312-linux_x86_64.whl"
-# -----------------------------------------------------------------------------
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="${PROJECT_DIR:-$SCRIPT_DIR}"
@@ -52,13 +27,12 @@ if ! command -v rocminfo >/dev/null 2>&1; then
     wget -O "$tmp_deb" "$AMDGPU_INSTALL_DEB_URL"
     sudo apt install -y "$tmp_deb"
     rm -f "$tmp_deb"
-    # WSL usecase pulls the WSL-specific runtime; --no-dkms because WSL uses the
-    # Windows kernel driver, not a Linux DKMS module.
+    # WSL uses the Windows kernel driver
     sudo amdgpu-install -y --usecase=wsl,rocm --no-dkms
 else
     echo "rocminfo already present — skipping amdgpu-install."
 fi
-# add yourself to the render/video groups (needed to access the GPU)
+# GPU device access
 sudo usermod -aG render,video "$USER" || true
 
 say "GPU as seen by ROCm (expect gfx1100 for the 7900 XTX):"
@@ -75,8 +49,7 @@ echo "venv python: $(python --version)  ->  wheels MUST be the matching cpXYZ ta
 pip install "$TORCH_WHL_URL" "$TORCHVISION_WHL_URL"
 
 say "4/5  App dependencies (torch already satisfied by the ROCm wheels)"
-# Pin the ROCm torch we just installed so a transitive dependency can't make pip
-# pull a CPU torch from PyPI and clobber the GPU build.
+# keep dependencies from replacing ROCm torch with the CPU build
 torch_constraint="$(mktemp)"
 printf 'torch==%s\n' "$(python -c 'import torch; print(torch.__version__)')" > "$torch_constraint"
 pip install -c "$torch_constraint" -r "$PROJECT_DIR/requirements.txt"
