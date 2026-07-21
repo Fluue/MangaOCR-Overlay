@@ -47,21 +47,31 @@ uploaded anywhere.
 
 
 
-https://github.com/user-attachments/assets/3d5c219a-0761-4ce6-8b3c-c0c82687f0ab
+
+
+https://github.com/user-attachments/assets/a515eb38-7745-4d33-b9a7-9fa171fc5e58
+
+
+
+
+
 
 
 
 Hover any detected box and Yomitan pops up, exactly like normal web text:
 
-![Yomitan dictionary popping up over an OCR box (降り → down-train)](docs/screenshot-yomitan.png)
+![Yomitan dictionary popping up over an OCR box (お荷物 → baggage)](<img width="1508" height="955" alt="example-yomitan" src="https://github.com/user-attachments/assets/cc6d7893-09c5-4c8d-adc9-cbbc6f713a07" />
+)
 
 The userscript draws selectable overlay boxes on the page, with an on-page control panel:
 
-![OCR overlay boxes drawn over a manga page, plus the control panel](docs/screenshot-overlay.png)
+![OCR overlay boxes drawn over a manga page](<img width="1510" height="955" alt="example-overlay" src="https://github.com/user-attachments/assets/b3fb3fdd-1c6b-4b2f-b350-98eac2eeb51a" />
+)
 
 The overlay text is real and selectable, highlight it like anything else on the web:
 
-![Selectable text highlighted over the manga art](docs/screenshot-selectable.png)
+![Text outlines disabled](<img width="1508" height="958" alt="example-outlines-disabled" src="https://github.com/user-attachments/assets/f8570292-8322-4e63-abe9-7e80b39df70d" />
+)
 
 ---
 
