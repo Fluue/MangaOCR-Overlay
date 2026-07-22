@@ -62,7 +62,7 @@ Usable with Yomitan:
 
 OCR overlay:
 
-![OCR overlay boxes drawn over a manga page](example-overlay.png)
+![OCR overlay boxes drawn over a manga page](docs/example-overlay.png)
 
 Outline toggle:
 
