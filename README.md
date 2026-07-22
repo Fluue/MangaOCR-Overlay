@@ -55,6 +55,7 @@ https://github.com/user-attachments/assets/c56a3399-0562-49a8-817e-3100b7612f4d
 
 
 
+
 Usable with Yomitan:
 
 ![Yomitan dictionary usage (お荷物 → luggage)](docs/example-yomitan.png)
