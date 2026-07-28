@@ -7,7 +7,7 @@ looks like [url, ?, offset]; when offset > 0 the downloaded file is shuffled in 
 Tachiyomi/Mihon MangaFire extension (and the site itself) uses.
 
 Usage:
-    python descramble.py scrambled.jpg 5 clean.jpg
+    python server/descramble.py scrambled.jpg 5 clean.jpg
                           ^input        ^offset ^output (optional)
 
 You get the offset from the userscript's on-page inspector panel (the "off=" value

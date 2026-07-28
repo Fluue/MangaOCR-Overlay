@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MangaOCR
 // @namespace    local.manga-ocr
-// @version      2.3.0
+// @version      2.6.8
 // @description  Auto OCRs manga images through a local Python server and injects selectable Japanese text overlays for Yomitan. Draggable/minimizable panel + optional OCR-result cache + background read-ahead preloading.
 // @match        *://*/*
 // @grant        GM_addStyle
@@ -17,7 +17,16 @@
 (() => {
     "use strict";
 
+    // MangaFire needs its dedicated descramble-aware userscript. Running this
+    // generic image OCR alongside it causes duplicate requests and overlays.
+    if (/(^|\.)mangafire\.to$/i.test(location.hostname)) return;
+
     const SERVER_URL = "http://127.0.0.1:8766/ocr";
+    const HEALTH_URL = "http://127.0.0.1:8766/health";
+    const BABERU_INSTALL_URL = "http://127.0.0.1:8766/models/baberu/install";
+    // Keep vertical selectable text inside mokuro's measured boxes while
+    // preserving the detector's column spacing.
+    const VERTICAL_TEXT_SCALE = 0.94;
 
     // whitelist mode leaves other sites dormant
     const GUI_WHITELIST = [
@@ -44,11 +53,12 @@
         panelCollapsed: false,
         cacheMode: "session",
         preloadCount: 0,
+        ocrModel: "manga-ocr",
     };
 
     const CACHE_KEY = "jp_ocr_yomitan_cache";
     // invalidates persistent OCR from older script/model versions
-    const CACHE_VERSION = "2.2.0";
+    const CACHE_VERSION = "2.6.0";
     const CACHE_MAX_ENTRIES = 600;
     const CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
@@ -309,6 +319,20 @@
             margin-top: 5px;
         }
 
+        #jp-ocr-yomitan-panel .jp-ocr-run-row {
+            display: grid;
+            grid-template-columns: 11fr 9fr;
+            gap: 7px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-model-select {
+            gap: 4px;
+            white-space: nowrap;
+            font-size: 11px;
+        }
+
+        #jp-ocr-yomitan-panel .jp-ocr-model-select select { min-width: 0; }
+
         #jp-ocr-yomitan-panel button.danger {
             border-color: rgba(190, 24, 93, .55);
             background: rgba(136, 19, 55, .2);
@@ -335,6 +359,7 @@
             background: transparent;
             border: 0;
             overflow: visible;
+            /* The server preserves the detector's real line boundaries. */
             white-space: pre;
             font-family: "Noto Sans JP", "Yu Gothic", "Meiryo", sans-serif;
             line-height: 1;
@@ -358,8 +383,6 @@
             border: 0;
             z-index: 11;
             padding: 2px;
-            min-width: max-content;
-            min-height: max-content;
         }
     `);
 
@@ -378,12 +401,86 @@
     }
 
     function cacheKeyFor(src) {
-        return src && !src.startsWith("data:") ? `${CACHE_VERSION}:${src.split("#")[0]}` : null;
+        return src && !src.startsWith("data:") ? `${CACHE_VERSION}:${STATE.settings.ocrModel}:${src.split("#")[0]}` : null;
     }
 
     function sourceUrlForCacheKey(key) {
         const prefix = `${CACHE_VERSION}:`;
-        return key && key.startsWith(prefix) ? key.slice(prefix.length) : key;
+        if (!key || !key.startsWith(prefix)) return key;
+        const modelEnd = key.indexOf(":", prefix.length);
+        return modelEnd >= 0 ? key.slice(modelEnd + 1) : key;
+    }
+
+    function modelForCacheKey(key) {
+        const prefix = `${CACHE_VERSION}:`;
+        if (!key || !key.startsWith(prefix)) return STATE.settings.ocrModel;
+        const modelEnd = key.indexOf(":", prefix.length);
+        return modelEnd >= 0 ? key.slice(prefix.length, modelEnd) : STATE.settings.ocrModel;
+    }
+
+    function serverJson(url, method = "GET") {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method, url, timeout: 30000,
+                onload: (response) => {
+                    try { resolve(JSON.parse(response.responseText)); }
+                    catch { reject(new Error("Server returned non-JSON.")); }
+                },
+                onerror: () => reject(new Error("Server unreachable.")),
+                ontimeout: () => reject(new Error("Server request timed out.")),
+            });
+        });
+    }
+
+    function activateOcrModel(model, selector) {
+        STATE.settings.ocrModel = model;
+        selector.value = model;
+        resetProcessedImages();
+        saveSettings();
+        setStatus(`OCR model: ${selector.options[selector.selectedIndex].text}.`);
+        scheduleScan();
+    }
+
+    async function waitForBaberuInstall() {
+        for (let attempt = 0; attempt < 300; attempt++) {
+            const health = await serverJson(HEALTH_URL);
+            const baberu = health.models?.["baberu-ocr"];
+            const install = baberu?.install;
+            if (baberu?.available && install?.status === "ready") return;
+            if (install?.status === "failed") throw new Error(install.error || "Baberu installation failed.");
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        throw new Error("Baberu download timed out.");
+    }
+
+    async function chooseOcrModel(selector) {
+        const previous = STATE.settings.ocrModel;
+        const wanted = selector.value;
+        if (wanted === previous) return;
+        if (wanted === "manga-ocr") { activateOcrModel(wanted, selector); return; }
+
+        selector.disabled = true;
+        try {
+            const health = await serverJson(HEALTH_URL);
+            if (health.models?.["baberu-ocr"]?.available) {
+                activateOcrModel(wanted, selector);
+                return;
+            }
+            if (!confirm("Baberu OCR is not installed. Download its ~121 MB local model and the best runtime for this PC now?")) {
+                selector.value = previous;
+                return;
+            }
+            setStatus("Downloading Baberu OCR…");
+            const started = await serverJson(BABERU_INSTALL_URL, "POST");
+            if (!started.ok) throw new Error(started.error || "Could not start the Baberu download.");
+            await waitForBaberuInstall();
+            activateOcrModel(wanted, selector);
+        } catch (error) {
+            selector.value = previous;
+            setStatus(`Baberu unavailable: ${error.message}`);
+        } finally {
+            selector.disabled = false;
+        }
     }
 
     // lazy-load placeholders are not page images
@@ -485,7 +582,7 @@
             if (cacheGet(key)) { releaseRequestSlot(); return; }
             try {
                 const blob = await fetchImageAsBlob(sourceUrlForCacheKey(key));
-                const result = await sendImageToOcrServer(blob);
+                const result = await sendImageToOcrServer(blob, modelForCacheKey(key));
                 if (result && result.ok) cacheSet(key, result);
             } finally {
                 releaseRequestSlot();
@@ -507,8 +604,13 @@
 
     // a reused image element needs fresh OCR
     function needsImgOcr(img, src) {
-        if (!img.getAttribute("data-jp-ocr-state")) return true;
+        const state = img.getAttribute("data-jp-ocr-state");
+        if (!state) return true;
         const key = cacheKeyFor(src);
+        if (state === "processing") return false;
+        // Do not repeatedly retry a failed image on every mutation/scroll. A
+        // changed source is still picked up automatically, and Run now retries it.
+        if (state === "error") return img.dataset.jpOcrSrc !== key && !!img.dataset.jpOcrSrc;
         return key != null && img.dataset.jpOcrSrc !== key;
     }
 
@@ -586,7 +688,7 @@
                     </div>
                 </section>
 
-                <section class="jp-ocr-section"><button id="jp-ocr-run-now">OCR visible images now</button></section>
+                <section class="jp-ocr-section jp-ocr-run-row"><button id="jp-ocr-run-now">OCR visible images now</button><label class="jp-ocr-model-select">Model:<select id="jp-ocr-model"><option value="manga-ocr">Manga OCR</option><option value="baberu-ocr">Baberu OCR</option></select></label></section>
 
                 <section class="jp-ocr-section jp-ocr-action-grid">
                     <div><h2 class="jp-ocr-section-title">Overlays</h2><button id="jp-ocr-toggle-overlays" class="secondary">Hide/show overlays</button><button id="jp-ocr-clear" class="secondary">Clear page OCR</button></div>
@@ -616,6 +718,7 @@
         const whitelistContent = panel.querySelector("#jp-ocr-whitelist-content");
         const orientation  = panel.querySelector("#jp-ocr-orientation");
         const cache        = panel.querySelector("#jp-ocr-cache");
+        const ocrModel     = panel.querySelector("#jp-ocr-model");
         const preload      = panel.querySelector("#jp-ocr-preload");
         const whitelist    = panel.querySelector("#jp-ocr-whitelist");
 
@@ -624,6 +727,7 @@
         whitelistMode.checked = STATE.settings.whitelistMode;
         orientation.value     = STATE.settings.orientation;
         cache.value           = STATE.settings.cacheMode;
+        ocrModel.value        = STATE.settings.ocrModel;
         preload.value         = STATE.settings.preloadCount;
         whitelist.value       = STATE.settings.whitelist.join("\n");
 
@@ -643,6 +747,8 @@
             saveSettings();
             setStatus(`Cache: ${cache.value}.`);
         });
+
+        ocrModel.addEventListener("change", () => { void chooseOcrModel(ocrModel); });
 
         preload.addEventListener("change", () => {
             const n = Math.max(0, Math.min(20, parseInt(preload.value, 10) || 0));
@@ -729,7 +835,7 @@
                         setStatus(`Server returned non-JSON: ${response.responseText.slice(0, 80)}`);
                     }
                 },
-                onerror:  () => setStatus("Server unreachable — is ocr_server.py running?"),
+                onerror:  () => setStatus("Server unreachable — is server/ocr_server.py running?"),
                 ontimeout: () => setStatus("Server connection timed out after 5s."),
             });
         });
@@ -961,7 +1067,8 @@
 
         for (const candidate of candidates) await processImage(candidate);
 
-        refreshStatus();
+        // processImage leaves a useful success or error message. Do not replace
+        // it with the generic enabled message as soon as the queue finishes.
     }
 
     async function processImage({ img, src, host }) {
@@ -974,6 +1081,7 @@
 
         try {
             const cacheKey = cacheKeyFor(src);
+            img.dataset.jpOcrSrc = cacheKey || "";
             const cached = cacheGet(cacheKey);
             if (cached) {
                 if (!imageStillMatches(img, cacheKey)) {
@@ -994,7 +1102,7 @@
             console.log(`[JP OCR] blob: ${blob.size} bytes`);
 
             setStatus(`Sending ${Math.round(blob.size / 1024)} KB to OCR server…`);
-            const result = await sendImageToOcrServer(blob);
+            const result = await sendImageToOcrServer(blob, modelForCacheKey(cacheKey));
             console.log(`[JP OCR] response: ok=${result.ok} items=${result.items?.length ?? "n/a"}`);
 
             if (!result.ok) throw new Error(result.error || "OCR server returned an error.");
@@ -1043,9 +1151,10 @@
         });
     }
 
-    function sendImageToOcrServer(blob) {
+    function sendImageToOcrServer(blob, model = STATE.settings.ocrModel) {
         const form = new FormData();
         form.append("image", blob, "page.png");
+        form.append("model", model);
 
         return new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
@@ -1111,17 +1220,66 @@
             node.style.width  = `${w}px`;
             node.style.height = `${h}px`;
 
+            const lineHeight = Number(item.line_height);
             // mokuro font size is in source-image pixels
             const fontScale = (scaleX + scaleY) / 2;
             const estimate = isVertical ? w * 0.85 : h * 0.8;
-            const fontSize = item.font_size > 0 ? item.font_size * fontScale : estimate;
+            const sourceFontSize = item.font_size > 0 ? item.font_size * fontScale : estimate;
+            let fontSize = sourceFontSize;
+            let cssLineHeight = lineHeight;
+            if (isVertical) {
+                fontSize = fitVerticalFontSize(text, w, h, fontSize * VERTICAL_TEXT_SCALE, lineHeight);
+                cssLineHeight = fitVerticalLineHeight(text, w, fontSize, sourceFontSize, lineHeight);
+            } else {
+                fontSize = fitHorizontalFontSize(text, w, h, fontSize);
+            }
 
             node.style.fontSize = `${Math.max(1, fontSize)}px`;
+            if (isVertical && Number.isFinite(cssLineHeight) && cssLineHeight > 0) {
+                node.style.lineHeight = String(cssLineHeight);
+            }
+            if (isVertical && text.split("\n").length === 1) {
+                // vertical-rl otherwise anchors a lone column on the right of
+                // a wide detector box; centre it without changing tight boxes.
+                node.style.paddingRight = `${Math.max(0, (w - fontSize) / 2)}px`;
+            }
             layer.appendChild(node);
         }
 
         document.body.appendChild(layer);
         console.log(`[JP OCR] overlay: ${result.items.length} item(s) at ${Math.round(displayRect.left)},${Math.round(displayRect.top)} ${Math.round(displayRect.width)}x${Math.round(displayRect.height)}`);
+    }
+
+    function fitHorizontalFontSize(text, width, height, fontSize) {
+        const lines = text.split("\n");
+        const canvas = document.createElement("canvas");
+        const context = canvas.getContext("2d");
+        if (!context) return fontSize;
+        context.font = `${fontSize}px "Noto Sans JP", "Yu Gothic", "Meiryo", sans-serif`;
+        const textWidth = Math.max(1, ...lines.map((line) => context.measureText(line).width));
+        const textHeight = Math.max(1, fontSize * lines.length);
+        // Reserve the hover padding so the visible text stays inside the box.
+        const availableWidth = Math.max(1, width - 4);
+        const availableHeight = Math.max(1, height - 4);
+        return fontSize * Math.min(1, availableWidth / textWidth, availableHeight / textHeight);
+    }
+
+    function fitVerticalFontSize(text, width, height, fontSize, lineHeight) {
+        const lines = text.split("\n");
+        const columns = Math.max(1, lines.length);
+        const longestLine = Math.max(1, ...lines.map((line) => [...line].length));
+        const columnGap = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 1;
+        const widthLimit = Math.max(1, width - 2) / (columns * columnGap);
+        const heightLimit = Math.max(1, height - 2) / longestLine;
+        return Math.min(fontSize, widthLimit, heightLimit);
+    }
+
+    function fitVerticalLineHeight(text, width, fontSize, sourceFontSize, lineHeight) {
+        if (!Number.isFinite(lineHeight) || lineHeight <= 0 || fontSize <= 0) return lineHeight;
+        const columns = Math.max(1, text.split("\n").length);
+        const preservedGap = lineHeight * (sourceFontSize / fontSize);
+        const widthLimit = Math.max(1, width - 2) / (columns * fontSize);
+        return Math.max(1, Math.min(preservedGap, widthLimit));
     }
 
     function removeExistingOverlay(img) {

@@ -35,5 +35,5 @@ if not defined GPU_PY (
 )
 
 echo Starting server on %GPU_PY%  ^(OCR_BATCH_SIZE=%OCR_BATCH_SIZE%^)
-"%GPU_PY%" ocr_server.py
+"%GPU_PY%" server\ocr_server.py
 pause

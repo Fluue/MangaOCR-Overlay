@@ -48,8 +48,8 @@ HOW TO USE
 Fallback: run-cpu.bat runs on CPU. It prefers the dedicated CPU env (.venv), but
 if you only built the ROCm env it reuses .venv-rocm with FORCE_CPU=1 -- so you can
 force CPU without a second install. (You can also do it by hand:
-In Command Prompt: set FORCE_CPU=1 & .venv-rocm\Scripts\python.exe ocr_server.py
-In PowerShell: $env:FORCE_CPU = "1"; & .\.venv-rocm\Scripts\python.exe ocr_server.py)
+In Command Prompt: set FORCE_CPU=1 & .venv-rocm\Scripts\python.exe server/ocr_server.py
+In PowerShell: $env:FORCE_CPU = "1"; & .\.venv-rocm\Scripts\python.exe server/ocr_server.py)
 
   PERFORMANCE WARNING: CPU mode on the ROCm env is ~10-18x SLOWER than a proper
   CPU install. AMD's ROCm torch wheel does CPU math with OpenBLAS (BLAS_INFO=open),
@@ -127,7 +127,7 @@ WSL2 + ROCm (Linux in a lightweight VM). It still works and the code is identica
 (ROCm = device "cuda"), but it needs an admin `wsl --install` + reboot and a
 Linux ROCm install, so the native-Windows path above is simpler. If you want it:
 setup-rocm-wsl.sh + requirements.txt automate the in-WSL install; run
-ocr_server.py inside WSL (localhost is forwarded, so 127.0.0.1:8766 still works
+server/ocr_server.py inside WSL (localhost is forwarded, so 127.0.0.1:8766 still works
 in the browser). Read the comments at the top of setup-rocm-wsl.sh first — it
 also has editable version URLs.
 ===============================================================================

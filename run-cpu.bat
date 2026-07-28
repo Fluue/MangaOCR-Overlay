@@ -59,5 +59,5 @@ if defined FORCE_CPU (
 ) else (
     echo Starting server on %CPU_PY%
 )
-"%CPU_PY%" ocr_server.py
+"%CPU_PY%" server\ocr_server.py
 pause

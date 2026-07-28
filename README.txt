@@ -43,24 +43,38 @@ Then install ONE userscript in Tampermonkey:
   - MangaFireOCR.user.js   for mangafire.to (needs special handling, see below)
 Don't run both on the same site.
 
+Manga OCR is the default model. Both panels also have a "Model" selector for
+Baberu OCR. The first Baberu selection asks for confirmation, then the local
+server downloads its model and matching runtime; no separate installer or server
+restart is needed.
+
 
 FILES
 -----
-ocr_server.py
+server/ocr_server.py
     Flask server on 127.0.0.1:8766. Uses mokuro's MangaPageOcr (trained
-    text-block detector + manga-ocr) to find text and read it.
+    text-block detector) with Manga OCR by default, or optional Baberu OCR.
     Endpoints:
-      GET  /health -> {"ok": true, "device": "cpu"/"cuda...", "ocr_batch_size", ...}
-      POST /ocr    -> multipart form, field "image" (the page as PNG/JPEG bytes)
+      GET  /health -> {"ok": true, "device": "cpu"/"cuda...", "ocr_batch_size",
+                       model availability/install status, ...}
+      POST /ocr    -> multipart form, field "image" (the page as PNG/JPEG bytes);
+                       optional "model" is "manga-ocr" (default) or "baberu-ocr"
                    -> {"ok": true, "ocr_width", "ocr_height",
-                       "items":[{text,x,y,w,h,vertical,font_size,confidence}]}
+                       "items":[{text,x,y,w,h,vertical,font_size,line_height,confidence}]}
+      POST /models/baberu/install -> starts the one-time Baberu download/install.
     Coordinates are in the *source image's* pixel space; x,y = top-left of the
     text block, w,h = its size, text uses "\n" between detected lines.
     confidence is currently null: mokuro/manga-ocr does not provide a calibrated
     per-block score, and the server never filters text by confidence.
 
-batched_ocr.py
-    BatchedMangaPageOcr — a subclass of mokuro's MangaPageOcr that ocr_server.py
+server/baberu_ocr.py
+    Local ONNX recognizer for the optional Baberu model. The first-use installer
+    downloads it to .models/baberu-ocr and chooses CUDA on NVIDIA, DirectML on
+    Windows AMD GPUs, or CPU if no suitable GPU runtime is available. Set
+    BABERU_PROVIDER to cpu/cuda/directml/migraphx/rocm to override auto-choice.
+
+server/batched_ocr.py
+    BatchedMangaPageOcr — a subclass of mokuro's MangaPageOcr that server/ocr_server.py
     uses instead of the stock class. Keeps mokuro's detector + line-splitting
     EXACTLY, but OCRs a page's line crops in batched manga-ocr generate() calls
     instead of one-at-a-time. Stock mokuro runs batch-size-1
@@ -82,12 +96,15 @@ MangaOCR.user.js
     shipped GUI_WHITELIST is empty. On a new site, use Tampermonkey's extension
     menu command "MangaOCR: open panel on this site" (or Ctrl+Shift+Y) to
     force-show the panel, then "Add current site". Turn whitelist mode OFF to
-    run everywhere.
+    run everywhere. Its Model selector chooses Manga OCR or Baberu OCR; cached
+    results are kept separate for each model.
 
 MangaFireOCR.user.js
     The mangafire.to-specific userscript. mangafire needs special handling
-    (scrambled images + blocked devtools + JS-loaded pages, see below). Hooks
-    the site's own API calls, descrambles images, OCRs them via the same server.
+    (scrambled images + blocked devtools + JS-loaded pages, see below). Captures
+    the reader's own page metadata, fetches the displayed image in page context
+    (with a Tampermonkey-request fallback), descrambles it, then OCRs it via the
+    same server.
     Has an on-page panel (bottom-right) that also acts as a page-URL "inspector".
     The panel can be dragged by its title bar and minimized (the ▁ button);
     position + collapsed state persist. It also has a "Cache:" dropdown — see
@@ -113,9 +130,9 @@ MangaFireOCR.user.js
     limits it to mangafire, so this is just a safety net — nothing runs unless the
     host matches. Edit it only if mangafire moves domains.
 
-descramble.py
+server/descramble.py
     Standalone CLI to descramble one already-downloaded mangafire image:
-        python descramble.py scrambled.jpg <offset> clean.jpg
+        python server/descramble.py scrambled.jpg <offset> clean.jpg
     NOT part of the live pipeline — the userscript descrambles in-browser (in a
     canvas) automatically. This is a separate debugging/offline utility and the
     clearest reference implementation of the algorithm (see REFERENCE / NOTICE).
@@ -167,7 +184,7 @@ setup-rocm-windows.ps1  (AMD) / README-ROCM.txt / setup-rocm-wsl.sh
       already loaded for the user.
 
    b) The CDN images are TILE-SCRAMBLED when offset > 0. The userscript and
-      descramble.py both reproduce the exact algorithm (verified to round-trip):
+      server/descramble.py both reproduce the exact algorithm (verified to round-trip):
         PIECE_SIZE=200, MIN_SPLIT_COUNT=5
         pieceW = min(200, ceilDiv(width,5)); xMax = ceilDiv(width,pieceW)-1  (same for y)
         for each tile (x,y): copy from
@@ -193,7 +210,7 @@ setup-rocm-windows.ps1  (AMD) / README-ROCM.txt / setup-rocm-wsl.sh
    server writes each upload to a temp file and deletes it. That's intentional.
 
 4. The /ocr response contract is shared by BOTH userscripts. If you change the
-   JSON shape in ocr_server.py, update both userscripts' overlay parsers.
+   JSON shape in server/ocr_server.py, update both userscripts' overlay parsers.
 
 5. WINDOWS CONSOLE + JAPANESE: printing Japanese to the terminal can throw
    UnicodeEncodeError (cp1252). That's a console artifact, NOT an OCR failure.
@@ -203,15 +220,15 @@ setup-rocm-windows.ps1  (AMD) / README-ROCM.txt / setup-rocm-wsl.sh
 
 GPU NOTES (summary and full runbook in README-ROCM.txt)
 -----------------------------------------------------
-The device is auto-picked via torch.cuda.is_available(), so ocr_server.py +
-batched_ocr.py run UNCHANGED on GPU. Two vendors:
+The device is auto-picked via torch.cuda.is_available(), so server/ocr_server.py +
+server/batched_ocr.py run UNCHANGED on GPU. Two vendors:
   - NVIDIA: install a CUDA build of PyTorch (setup-cuda.bat / run-gpu.bat).
   - AMD: PyTorch exposes ROCm through the CUDA API too (device "cuda"), so the
     same code auto-picks the card on native Windows via ROCm, no WSL
     (setup-rocm-windows.ps1 / run-gpu.bat).
 Both use the identical "cuda" device path — the AMD/ROCm path is the one
 exercised in testing; the CUDA installer is standard but untested on real NVIDIA
-hardware myself. The batching in batched_ocr.py is what makes any GPU pay
+hardware myself. The batching in server/batched_ocr.py is what makes any GPU pay
 off (batch-size-1 starves it); run-gpu.bat sets OCR_BATCH_SIZE=48. It auto-picks
 whichever GPU env you built (.venv-cuda or .venv-rocm), so the same launcher
 serves both vendors. Set env FORCE_CPU=1 to force CPU even in a GPU env.
@@ -228,17 +245,18 @@ to disk after). Your numbers will differ with hardware.
 OCR-RESULT CACHE (panel "Cache:" dropdown)
 ------------------------------------------
 OCR is the slow step, so each page's result JSON can be cached and reused, keyed
-by the image's source URL plus an OCR-cache version (for mangafire that's the
-scrambled CDN URL). A userscript update changes that version, so persistent
-results from an older script are not reused. Three modes:
+by the image's source URL, selected OCR model, and an OCR-cache version (for
+mangafire the URL is the scrambled CDN URL). A userscript update changes that
+version, so persistent results from an older script are not reused. Three modes:
   off         - never cache; every view re-runs the full pipeline.
   session     - in-memory only (default). Flipping back/forward between pages in
                 the same tab reuses results instantly; cleared on reload/close.
   persistent  - also written to Tampermonkey storage (GM_setValue), so re-reading
                 a chapter later (even after a browser restart) skips fetch +
                 descramble + OCR. Capped at 600 entries or 12 MiB; oldest writes
-                are evicted. OCR/model changes outside a userscript update still
-                require clearing the cache.
+                are evicted. Changing the selected model automatically uses a
+                separate cache; other server-side OCR changes still require a
+                cache clear.
 On a cache hit the overlay is rebuilt directly from the stored boxes (no server
 call). "Clear OCR cache" empties both tiers. If you change how a page is OCR'd
 you may want to Clear cache first. Stale overlays from a swapped-out or hidden
@@ -269,8 +287,9 @@ Full attributions and license notes are in NOTICE and LICENSE. In short:
   - Descramble algorithm + reader-API shape: derived from the Tachiyomi/Mihon
     MangaFire extension (github keiyoushi/extensions-source, MangaFire.kt and
     ImageInterceptor.kt), Apache-2.0.
-  - Detection/OCR: mokuro (github kha-white/mokuro) and manga-ocr
-    (github kha-white/manga-ocr). Detector weights: manga-image-translator
-    (github zyddnys/manga-image-translator).
+  - Detection/OCR: mokuro (github kha-white/mokuro), manga-ocr
+    (github kha-white/manga-ocr), and optional Baberu OCR
+    (huggingface.co/genshiai-daichi/baberu-ocr). Detector weights:
+    manga-image-translator (github zyddnys/manga-image-translator).
   - Yomitan: github yomidevs/yomitan (separate, unmodified extension).
 ===============================================================================

@@ -20,9 +20,10 @@ like on any normal web page.
       overlay boxes  <-  userscript  <-  JSON items  <-  back to browser
 ```
 
-The server pairs [mokuro](https://github.com/kha-white/mokuro)'s trained
+The default OCR uses [mokuro](https://github.com/kha-white/mokuro)'s trained
 text-block detector with [manga-ocr](https://github.com/kha-white/manga-ocr) to
-find and read Japanese text.
+find and read Japanese text. An optional second OCR model; "Baberu" is selectable from the
+panel.
 
 Everything runs locally. Image bytes go only to `127.0.0.1:8766`; nothing is
 uploaded anywhere.
@@ -31,12 +32,14 @@ uploaded anywhere.
 
 ##  Features
 
-- **Selectable overlay** real, invisible text boxes, so Yomitan (and normal
+- **Selectable overlay** invisible text boxes so Yomitan (and normal
   text selection) work.
 - **Two scripts** one tuned for `mangafire.to`, one universal script for any
   site that serves plain `<img>` pages.
 - **CPU or GPU** should work on any PC on CPU; optionally ~5–6× faster on an NVIDIA
   (CUDA) or AMD (ROCm) GPU.
+- **Two OCR models** use the default Manga OCR, or try optional Baberu OCR from
+  the panel.
 - **No manual Python setup** the setup script installs a project-local Python
   3.12 if you don't have one, and all dependencies. Model weights download
   themselves on first run.
@@ -187,23 +190,11 @@ contents, and press Ctrl+S.)*
 
 ---
 
-## 📂 What's included
+### Optional: Baberu OCR
 
-<details>
-<summary>File reference</summary>
-
-| File | Purpose |
-|------|---------|
-| `ocr_server.py` | Flask server on `127.0.0.1:8766` (`/health`, `/ocr`). |
-| `batched_ocr.py` | Batches a page's line crops into one manga-ocr call (~2× faster, identical output). |
-| `descramble.py` | Standalone CLI to descramble one mangafire image (debug/offline). |
-| `*.user.js` | The Tampermonkey userscripts (overlay + panel + cache + preload). |
-| `requirements.txt` | Shared Python dependencies. |
-| `run-*.bat`, `setup-*` | Start / install scripts. |
-| `README.txt` | Deep-dive orientation & "things that will bite you" notes. |
-| `README-ROCM.txt` | AMD GPU runbook. |
-
-</details>
+Choose **Model: Baberu OCR** beside the OCR button. The first selection
+opens a confirmation dialog; accepting it downloads the ~121 MB model. 
+It runs with no separate installer or server restart needed.
 
 ---
 
@@ -220,7 +211,7 @@ Tachiyomi/Mihon MangaFire extension
 ([keiyoushi/extensions-source](https://github.com/keiyoushi/extensions-source))
 attributed in [`NOTICE`](NOTICE). Detection/OCR is powered by
 [mokuro](https://github.com/kha-white/mokuro),
-[manga-ocr](https://github.com/kha-white/manga-ocr), and comic-text-detector
+[manga-ocr](https://github.com/kha-white/manga-ocr), or [Baberu OCR](https://huggingface.co/genshiai-daichi/baberu-ocr), and comic-text-detector
 weights from
 [manga-image-translator](https://github.com/zyddnys/manga-image-translator), each
 installed/downloaded separately under its own license.

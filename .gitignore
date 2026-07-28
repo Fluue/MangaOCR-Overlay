@@ -13,6 +13,7 @@ __pycache__/
 *.pt
 *.onnx
 models/
+.models/
 
 # Editor / OS cruft
 .vscode/
@@ -25,6 +26,9 @@ Thumbs.db
 *.jpg
 *.jpeg
 *.gif
+
+# Testing stuff
+.debug
 
 # Ship the curated screenshots used by README.md
 !docs/**/*.png

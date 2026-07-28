@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MangaFire OCR
 // @namespace    local.mangafire-ocr
-// @version      1.8.3
+// @version      2.1.14
 // @description  Descrambles mangafire.to page images and OCRs them through the local Python server so Yomitan can read the Japanese text. Works around the site's blocked devtools and scrambled images. Draggable/minimizable panel + optional OCR-result cache.
 // @match        *://mangafire.to/*
 // @match        *://*.mangafire.to/*
@@ -25,9 +25,13 @@
 
     const SERVER_URL = "http://127.0.0.1:8766/ocr";
     const HEALTH_URL = "http://127.0.0.1:8766/health";
+    const BABERU_INSTALL_URL = "http://127.0.0.1:8766/models/baberu/install";
 
     const PIECE_SIZE = 200;
     const MIN_SPLIT_COUNT = 5;
+    // The current reader's rendered text runs a little larger than mokuro's
+    // source-pixel estimate. Keep the selectable glyphs inside their boxes.
+    const VERTICAL_TEXT_SCALE = 0.94;
 
     const DEFAULT_SETTINGS = {
         enabled: true,
@@ -45,11 +49,12 @@
         panelMinY: null,
         panelCollapsed: false,
         cacheMode: "session",
+        ocrModel: "manga-ocr",
     };
 
     const CACHE_KEY = "mf_ocr_cache";
     // invalidates persistent OCR from older script/model versions
-    const CACHE_VERSION = "1.7.0";
+    const CACHE_VERSION = "2.7.0";
     const CACHE_MAX_ENTRIES = 600;
     const CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
@@ -83,6 +88,7 @@
         memCache: new Map(),
         preloading: new Set(),
         preloadGeneration: 0,
+        lastImageDiagnostic: "",
     };
 
     // capture URL-to-offset mappings from the reader response
@@ -199,7 +205,82 @@
         });
     }
 
-    function fetchBitmap(url) {
+    const bitmapObjectUrls = new WeakMap();
+    const bitmapDiagnostics = new WeakMap();
+
+    function sampledBrightness(img) {
+        const canvas = document.createElement("canvas");
+        canvas.width = 12;
+        canvas.height = 12;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return null;
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        let total = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+            total += (pixels[i] + pixels[i + 1] + pixels[i + 2]) / 3;
+        }
+        return Math.round(total / (pixels.length / 4));
+    }
+
+    function bitmapFromBlob(blob, transport) {
+        return new Promise((resolve, reject) => {
+            if (!blob || !blob.size) {
+                reject(new Error("empty image response"));
+                return;
+            }
+            const objectUrl = URL.createObjectURL(blob);
+            const img = new Image();
+            img.decoding = "sync";
+            img.onload = () => {
+                img.onload = null;
+                img.onerror = null;
+                try {
+                    const brightness = sampledBrightness(img);
+                    bitmapDiagnostics.set(img, {
+                        brightness,
+                        description: `${transport}; input=${Math.round(blob.size / 1024)}KB; decoded=${img.naturalWidth}x${img.naturalHeight}; brightness=${brightness == null ? "?" : brightness}`,
+                    });
+                    bitmapObjectUrls.set(img, objectUrl);
+                    resolve(img);
+                } catch (error) {
+                    URL.revokeObjectURL(objectUrl);
+                    reject(error);
+                }
+            };
+            img.onerror = () => {
+                URL.revokeObjectURL(objectUrl);
+                reject(new Error("decode failed"));
+            };
+            img.src = objectUrl;
+        });
+    }
+
+    function releaseBitmap(bitmap) {
+        if (bitmap && typeof bitmap.close === "function") bitmap.close();
+        const objectUrl = bitmapObjectUrls.get(bitmap);
+        if (objectUrl) {
+            bitmapObjectUrls.delete(bitmap);
+            URL.revokeObjectURL(objectUrl);
+        }
+        bitmapDiagnostics.delete(bitmap);
+    }
+
+    async function fetchPageBitmap(url) {
+        // Current MangaFire reader images explicitly permit CORS. Fetching in
+        // the page context follows the same request path that renders the
+        // visible image in Firefox, unlike an extension-context GM request.
+        const response = await window.fetch(url, {
+            method: "GET",
+            mode: "cors",
+            credentials: "omit",
+            cache: "no-store",
+        });
+        if (!response.ok) throw new Error(`native fetch returned HTTP ${response.status}`);
+        return await bitmapFromBlob(await response.blob(), `native fetch HTTP ${response.status}`);
+    }
+
+    function fetchGmBitmap(url, priorError) {
         return new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
                 method: "GET",
@@ -208,30 +289,44 @@
                 timeout: 30000,
                 onload: async (response) => {
                     if (response.status < 200 || response.status >= 300) {
-                        return reject(new Error(`HTTP ${response.status} fetching image`));
+                        return reject(new Error(`GM fetch returned HTTP ${response.status}`));
                     }
                     try {
-                        const blob = response.response;
-                        if (window.createImageBitmap) {
-                            resolve(await createImageBitmap(blob));
-                        } else {
-                            const img = new Image();
-                            img.onload = () => resolve(img);
-                            img.onerror = () => reject(new Error("decode failed"));
-                            img.src = URL.createObjectURL(blob);
-                        }
-                    } catch (e) { reject(e); }
+                        const bitmap = await bitmapFromBlob(response.response, `GM fallback HTTP ${response.status}; native=${priorError.message}`);
+                        resolve(bitmap);
+                    } catch (error) { reject(error); }
                 },
-                onerror: () => reject(new Error("network error fetching image")),
-                ontimeout: () => reject(new Error("image fetch timed out")),
+                onerror: () => reject(new Error("GM image request failed")),
+                ontimeout: () => reject(new Error("GM image request timed out")),
             });
         });
     }
 
+    async function fetchBitmap(url) {
+        try {
+            const bitmap = await fetchPageBitmap(url);
+            // A non-black page should never decode to a fully black 12x12
+            // sample. Treat that as a bad transport result and try the legacy
+            // extension request once instead.
+            const diagnostic = bitmapDiagnostics.get(bitmap);
+            if (diagnostic && diagnostic.brightness != null && diagnostic.brightness <= 1) {
+                releaseBitmap(bitmap);
+                throw new Error("native fetch decoded as black");
+            }
+            return bitmap;
+        } catch (error) {
+            console.debug("[MF OCR] native image fetch failed; using GM fallback", error);
+            return await fetchGmBitmap(url, error);
+        }
+    }
 
     function getReaderElements() {
-            // pages may be images or already-descrambled canvases
-        const els = [...document.querySelectorAll("#page-wrapper img, #page-wrapper canvas, .page img, .page canvas")];
+        // MangaFire's current React reader renders direct page images with
+        // these classes. Prefer them over generic page/thumbnail images.
+        const modernReaderImages = [...document.querySelectorAll("img.reader-img, img.reader-swiper__img")];
+        const els = modernReaderImages.length > 0
+            ? modernReaderImages
+            : [...document.querySelectorAll("#page-wrapper img, #page-wrapper canvas, .page img, .page canvas")];
         if (els.length === 0) {
             els.push(...document.querySelectorAll("img, canvas"));
         }
@@ -252,7 +347,9 @@
     async function getCleanBlob(el) {
         if (el.tagName === "CANVAS") {
             try {
-                return await canvasToBlob(el);
+                const blob = await canvasToBlob(el);
+                STATE.lastImageDiagnostic = `reader canvas; output=${Math.round(blob.size / 1024)}KB`;
+                return blob;
             } catch (e) {
                 // a tainted canvas may still have a usable source URL
                 throw new Error("canvas is tainted, cannot read pixels: " + e.message);
@@ -262,17 +359,40 @@
         const src = el.currentSrc || el.src || el.dataset.src || "";
         if (!src || src.startsWith("data:")) throw new Error("img has no usable src");
         const key = stripHash(src);
+        // Preserve the original script's working fallback. Some MangaFire
+        // reader variants expose a usable page image without API metadata.
         const offset = STATE.offsets.has(key) ? STATE.offsets.get(key) : 0;
         const bitmap = await fetchBitmap(src);
         const canvas = descrambleToCanvas(bitmap, offset);
-        if (bitmap.close) bitmap.close();
-        return await canvasToBlob(canvas);
+        const diagnostic = (bitmapDiagnostics.get(bitmap) || {}).description || "image decode diagnostic unavailable";
+        releaseBitmap(bitmap);
+        const blob = await canvasToBlob(canvas);
+        STATE.lastImageDiagnostic = `${diagnostic}; offset=${offset}; output=${Math.round(blob.size / 1024)}KB`;
+        return blob;
     }
 
 
-    function sendToOcr(blob) {
+    function debugElementInfo(el) {
+        const rect = el.getBoundingClientRect();
+        return [
+            `tag=${el.tagName}`,
+            `class=${el.className || ""}`,
+            `src=${el.currentSrc || el.src || el.dataset.src || ""}`,
+            `natural=${el.naturalWidth || 0}x${el.naturalHeight || 0}`,
+            `complete=${el.complete == null ? "n/a" : el.complete}`,
+            `display=${getComputedStyle(el).display}`,
+            `rect=${Math.round(rect.width)}x${Math.round(rect.height)}`,
+            `decode=${STATE.lastImageDiagnostic || "not recorded"}`,
+        ].join("\n");
+    }
+
+    function sendToOcr(blob, model = STATE.settings.ocrModel, debugSource = "") {
         const form = new FormData();
         form.append("image", blob, "page.jpg");
+        form.append("model", model);
+        // Temporary server-side capture for diagnosing the current reader.
+        form.append("debug_capture", "mangafire");
+        if (debugSource) form.append("debug_source", debugSource);
         return new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
                 method: "POST",
@@ -283,7 +403,7 @@
                     try { resolve(JSON.parse(r.responseText)); }
                     catch { reject(new Error("server returned non-JSON: " + r.responseText.slice(0, 120))); }
                 },
-                onerror: () => reject(new Error("cannot reach OCR server — is ocr_server.py running?")),
+                onerror: () => reject(new Error("cannot reach OCR server — is server/ocr_server.py running?")),
                 ontimeout: () => reject(new Error("OCR server timed out")),
             });
         });
@@ -341,24 +461,79 @@
             node.className = "mf-ocr-text" + (vertical ? "" : " horizontal");
             node.textContent = text;
             node.title = text;
-            const w = Math.max(8, item.w * sx);
-            const h = Math.max(8, item.h * sy);
+            const w = Math.max(10, item.w * sx);
+            const h = Math.max(10, item.h * sy);
             node.style.left = `${item.x * sx}px`;
-            node.style.top = `${item.y * sy}px`;
             node.style.width = `${w}px`;
             node.style.height = `${h}px`;
             // older servers do not return mokuro's measured font size
             const estimate = vertical ? w * 0.85 : h * 0.8;
-            const fontPx = item.font_size ? item.font_size * fontScale : estimate;
+            const lineHeight = Number(item.line_height);
+            const sourceFontPx = item.font_size ? item.font_size * fontScale : estimate;
+            let fontPx = sourceFontPx;
+            let cssLineHeight = lineHeight;
+            if (vertical) {
+                fontPx = fitVerticalFontSize(text, w, h, fontPx * VERTICAL_TEXT_SCALE, lineHeight);
+                cssLineHeight = fitVerticalLineHeight(text, w, fontPx, sourceFontPx, lineHeight);
+            } else {
+                fontPx = fitHorizontalFontSize(text, w, h, fontPx);
+            }
             node.style.fontSize = `${Math.max(1, fontPx)}px`;
+            node.style.top = `${item.y * sy}px`;
+            if (vertical && Number.isFinite(cssLineHeight) && cssLineHeight > 0) {
+                node.style.lineHeight = String(cssLineHeight);
+            }
+            if (vertical && text.split("\n").length === 1) {
+                // vertical-rl places a lone column on the physical right. Centre
+                // it in a wide detector box; tight boxes naturally remain put.
+                node.style.paddingRight = `${Math.max(0, (w - fontPx) / 2)}px`;
+            }
             layer.appendChild(node);
         }
         document.body.appendChild(layer);
     }
 
+    function fitHorizontalFontSize(text, width, height, fontSize) {
+        const lines = text.split("\n");
+        const canvas = document.createElement("canvas");
+        const context = canvas.getContext("2d");
+        if (!context) return fontSize;
+        context.font = `${fontSize}px "Noto Sans JP", "Yu Gothic", "Meiryo", sans-serif`;
+        const textWidth = Math.max(1, ...lines.map((line) => context.measureText(line).width));
+        const textHeight = Math.max(1, fontSize * lines.length);
+        // Reserve the hover padding so the visible text stays inside the box.
+        const availableWidth = Math.max(1, width - 4);
+        const availableHeight = Math.max(1, height - 4);
+        return fontSize * Math.min(1, availableWidth / textWidth, availableHeight / textHeight);
+    }
+
+    function fitVerticalFontSize(text, width, height, fontSize, lineHeight) {
+        const lines = text.split("\n");
+        const columns = Math.max(1, lines.length);
+        const longestLine = Math.max(1, ...lines.map((line) => [...line].length));
+        const columnGap = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 1;
+        // Japanese upright glyphs consume approximately one em per character;
+        // cap both the vertical run and its columns within mokuro's box.
+        const widthLimit = Math.max(1, width - 2) / (columns * columnGap);
+        const heightLimit = Math.max(1, height - 2) / longestLine;
+        return Math.min(fontSize, widthLimit, heightLimit);
+    }
+
+    function fitVerticalLineHeight(text, width, fontSize, sourceFontSize, lineHeight) {
+        if (!Number.isFinite(lineHeight) || lineHeight <= 0 || fontSize <= 0) return lineHeight;
+        const columns = Math.max(1, text.split("\n").length);
+        // Preserve the detector's absolute column gap after shrinking glyphs,
+        // but never expand the columns beyond the detected box.
+        const preservedGap = lineHeight * (sourceFontSize / fontSize);
+        const widthLimit = Math.max(1, width - 2) / (columns * fontSize);
+        return Math.max(1, Math.min(preservedGap, widthLimit));
+    }
+
     async function processElement(el) {
         if (el.dataset.mfOcrState === "processing") return;
         el.dataset.mfOcrState = "processing";
+        const sourceKey = cacheKeyFor(el);
+        el.dataset.mfOcrSrc = sourceKey || "";
         cancelQueuedPreloads();
         await acquireRequestSlot(false);
         try {
@@ -375,7 +550,7 @@
             setStatus("Building clean image…");
             const blob = await getCleanBlob(el);
             setStatus(`OCR ${Math.round(blob.size / 1024)} KB…`);
-            const result = await sendToOcr(blob);
+            const result = await sendToOcr(blob, modelForCacheKey(key), debugElementInfo(el));
             if (!result.ok) throw new Error(result.error || "OCR error");
             cacheSet(key, result);
             if (!elementStillMatches(el, key)) {
@@ -386,7 +561,8 @@
             buildOverlay(el, result);
             el.dataset.mfOcrState = "done";
             el.dataset.mfOcrSrc = key || "";
-            setStatus(`OCR done: ${result.items.length} text item(s).`);
+            const diagnostic = result.client_debug ? ` (${result.client_debug})` : "";
+            setStatus(`OCR done: ${result.items.length} text item(s).${diagnostic}`);
             preloadAhead(key);
         } catch (e) {
             console.error("[MF OCR]", e);
@@ -406,15 +582,22 @@
         }
         pruneOrphanOverlays();
         // normal scans skip pages already processed
-        const els = getReaderElements().filter((el) => force || needsOcr(el));
+        const readerElements = getReaderElements();
+        refreshInspector();
+        const els = readerElements.filter((el) => force || needsOcr(el));
         if (els.length === 0) return;
         for (const el of els) await processElement(el);
     }
 
     // reused page elements need fresh OCR; unchanged ones avoid scan loops
     function needsOcr(el) {
-        if (!el.dataset.mfOcrState) return true;
+        const state = el.dataset.mfOcrState;
+        if (!state) return true;
         const key = cacheKeyFor(el);
+        if (state === "processing") return false;
+        // Retry a different page URL automatically, but leave a failed page for
+        // the explicit "OCR visible page(s) now" retry button.
+        if (state === "error") return el.dataset.mfOcrSrc !== key && !!el.dataset.mfOcrSrc;
         return key != null && el.dataset.mfOcrSrc !== key;
     }
 
@@ -449,9 +632,9 @@
             try {
                 const bitmap = await fetchBitmap(page.url);
                 const canvas = descrambleToCanvas(bitmap, page.offset);
-                if (bitmap.close) bitmap.close();
+                releaseBitmap(bitmap);
                 const blob = await canvasToBlob(canvas);
-                const result = await sendToOcr(blob);
+                const result = await sendToOcr(blob, modelForCacheKey(page.key));
                 if (result && result.ok) cacheSet(page.key, result);
             } finally {
                 releaseRequestSlot();
@@ -503,7 +686,79 @@
     function saveSettings() { GM_setValue("mf_ocr_settings", JSON.stringify(STATE.settings)); }
 
     function cacheKeyForUrl(src) {
-        return src && !src.startsWith("data:") ? `${CACHE_VERSION}:${stripHash(src)}` : null;
+        return src && !src.startsWith("data:") ? `${CACHE_VERSION}:${STATE.settings.ocrModel}:${stripHash(src)}` : null;
+    }
+
+    function modelForCacheKey(key) {
+        const prefix = `${CACHE_VERSION}:`;
+        if (!key || !key.startsWith(prefix)) return STATE.settings.ocrModel;
+        const modelEnd = key.indexOf(":", prefix.length);
+        return modelEnd >= 0 ? key.slice(prefix.length, modelEnd) : STATE.settings.ocrModel;
+    }
+
+    function serverJson(url, method = "GET") {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method, url, timeout: 30000,
+                onload: (response) => {
+                    try { resolve(JSON.parse(response.responseText)); }
+                    catch { reject(new Error("Server returned non-JSON.")); }
+                },
+                onerror: () => reject(new Error("Server unreachable.")),
+                ontimeout: () => reject(new Error("Server request timed out.")),
+            });
+        });
+    }
+
+    function activateOcrModel(model, selector) {
+        STATE.settings.ocrModel = model;
+        selector.value = model;
+        resetProcessed();
+        saveSettings();
+        setStatus(`OCR model: ${selector.options[selector.selectedIndex].text}.`);
+        scheduleScan();
+    }
+
+    async function waitForBaberuInstall() {
+        for (let attempt = 0; attempt < 300; attempt++) {
+            const health = await serverJson(HEALTH_URL);
+            const baberu = health.models?.["baberu-ocr"];
+            const install = baberu?.install;
+            if (baberu?.available && install?.status === "ready") return;
+            if (install?.status === "failed") throw new Error(install.error || "Baberu installation failed.");
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        throw new Error("Baberu download timed out.");
+    }
+
+    async function chooseOcrModel(selector) {
+        const previous = STATE.settings.ocrModel;
+        const wanted = selector.value;
+        if (wanted === previous) return;
+        if (wanted === "manga-ocr") { activateOcrModel(wanted, selector); return; }
+
+        selector.disabled = true;
+        try {
+            const health = await serverJson(HEALTH_URL);
+            if (health.models?.["baberu-ocr"]?.available) {
+                activateOcrModel(wanted, selector);
+                return;
+            }
+            if (!confirm("Baberu OCR is not installed. Download its ~121 MB local model and the best runtime for this PC now?")) {
+                selector.value = previous;
+                return;
+            }
+            setStatus("Downloading Baberu OCR…");
+            const started = await serverJson(BABERU_INSTALL_URL, "POST");
+            if (!started.ok) throw new Error(started.error || "Could not start the Baberu download.");
+            await waitForBaberuInstall();
+            activateOcrModel(wanted, selector);
+        } catch (error) {
+            selector.value = previous;
+            setStatus(`Baberu unavailable: ${error.message}`);
+        } finally {
+            selector.disabled = false;
+        }
     }
 
     function cacheKeyFor(el) {
@@ -614,7 +869,13 @@
     function refreshInspector() {
         const n = document.querySelector("#mf-ocr-inspect");
         if (!n) return;
-        if (STATE.captures.length === 0) { n.textContent = "No page URLs captured yet — open/scroll the reader."; return; }
+        if (STATE.captures.length === 0) {
+            const modernPageCount = document.querySelectorAll("img.reader-img, img.reader-swiper__img").length;
+            n.textContent = modernPageCount > 0
+                ? `Current reader detected: ${modernPageCount} page image(s).`
+                : "No page URLs captured yet — open/scroll the reader.";
+            return;
+        }
         n.textContent = STATE.captures
             .map((c) => `#${c.index} off=${c.offset}  ${c.url}`)
             .join("\n");
@@ -671,6 +932,9 @@
             #mf-ocr-panel .mf-toggle-row:hover{background:rgba(63,70,82,.48);}
             #mf-ocr-panel .mf-preload-row{display:flex;align-items:center;gap:6px;margin-top:7px;color:#d4d4d8;font-size:12px;}
             #mf-ocr-panel .mf-actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;}
+            #mf-ocr-panel .mf-ocr-run-row{display:grid;grid-template-columns:2fr 1fr;gap:7px;}
+            #mf-ocr-panel .mf-ocr-model-select{gap:4px;white-space:nowrap;font-size:11px;}
+            #mf-ocr-panel .mf-ocr-model-select select{min-width:0;}
             #mf-ocr-panel .mf-actions button + button{margin-top:5px;}
             #mf-ocr-inspect{margin-top:5px;max-height:72px;overflow:auto;white-space:pre-wrap;
                 word-break:break-all;font:10px/1.3 ui-monospace,Consolas,monospace;color:#d4d4d8;background:#10101f;
@@ -678,13 +942,14 @@
             .mf-ocr-layer{position:absolute;z-index:10;pointer-events:none;}
             .mf-ocr-layer.hidden{display:none;}
             .mf-ocr-text{position:absolute;box-sizing:border-box;pointer-events:auto;user-select:text;
-                color:transparent;background:transparent;border:0;
+                -webkit-user-select:text;color:transparent;background:transparent;border:0;overflow:visible;
+                /* The server preserves the detector's real line boundaries. */
                 white-space:pre;writing-mode:vertical-rl;text-orientation:upright;line-height:1;
                 font-family:"Noto Sans JP","Yu Gothic","Meiryo",sans-serif;}
             .mf-ocr-text.horizontal{writing-mode:horizontal-tb;text-orientation:mixed;}
             .mf-ocr-layer.show-outlines .mf-ocr-text{outline:1px dashed rgba(88,145,255,.65);outline-offset:-1px;}
             .mf-ocr-text:hover{color:#000;background:rgba(255,255,210,.92);border:1px solid rgba(60,120,255,.9);
-                border:0;z-index:11;padding:2px;min-width:max-content;min-height:max-content;}
+                border:0;z-index:11;padding:2px;}
         `);
 
         const panel = document.createElement("div");
@@ -702,7 +967,7 @@
                     <div class="mf-grid" style="margin-top:7px"><label><span class="mf-field-label">Text orientation</span><select id="mf-ocr-orientation"><option value="vertical">Vertical text</option><option value="horizontal">Horizontal text</option></select></label><label><span class="mf-field-label">OCR result cache</span><select id="mf-ocr-cache"><option value="off">Disabled</option><option value="session">Session only</option><option value="persistent">Persistent</option></select></label></div>
                     <label class="mf-preload-row">Preload next <input id="mf-ocr-preload" type="number" min="0" max="20" step="1"> pages</label>
                 </section>
-                <section class="mf-section"><button id="mf-ocr-run">OCR visible page(s) now</button></section>
+                <section class="mf-section mf-ocr-run-row"><button id="mf-ocr-run">OCR visible page(s) now</button><label class="mf-ocr-model-select">Model:<select id="mf-ocr-model"><option value="manga-ocr">Manga OCR</option><option value="baberu-ocr">Baberu OCR</option></select></label></section>
                 <section class="mf-section mf-actions"><div><h2 class="mf-section-title">Overlays</h2><button id="mf-ocr-toggle" class="secondary">Hide/show overlays</button><button id="mf-ocr-clear" class="secondary">Clear overlays</button></div><div><h2 class="mf-section-title">Support &amp; cache</h2><button id="mf-ocr-test" class="secondary">Test server</button><button id="mf-ocr-clear-cache" class="danger">Clear OCR cache</button></div></section>
                 <section class="mf-section"><h2 class="mf-section-title">Reader inspector</h2><div id="mf-ocr-inspect">No page URLs captured yet — open/scroll the reader.</div></section>
             </div>
@@ -725,12 +990,14 @@
         const jaOnly = panel.querySelector("#mf-ocr-jaonly");
         const orient = panel.querySelector("#mf-ocr-orientation");
         const cache = panel.querySelector("#mf-ocr-cache");
+        const ocrModel = panel.querySelector("#mf-ocr-model");
         const preload = panel.querySelector("#mf-ocr-preload");
         enabled.checked = STATE.settings.enabled;
         outlines.checked = STATE.settings.showOutlines;
         jaOnly.checked = STATE.settings.requireJapanese;
         orient.value = STATE.settings.orientation;
         cache.value = STATE.settings.cacheMode;
+        ocrModel.value = STATE.settings.ocrModel;
         preload.value = STATE.settings.preloadCount;
 
         enabled.onchange = () => { STATE.settings.enabled = enabled.checked; saveSettings(); scheduleScan(); };
@@ -741,6 +1008,7 @@
         jaOnly.onchange = () => { STATE.settings.requireJapanese = jaOnly.checked; saveSettings(); reflectLanguageStatus(); scheduleScan(); };
         orient.onchange = () => { STATE.settings.orientation = orient.value; saveSettings(); resetProcessed(); scheduleScan(); };
         cache.onchange = () => { STATE.settings.cacheMode = cache.value; saveSettings(); setStatus(`Cache: ${cache.value}.`); };
+        ocrModel.onchange = () => { void chooseOcrModel(ocrModel); };
         preload.onchange = () => {
             const n = Math.max(0, Math.min(20, parseInt(preload.value, 10) || 0));
             STATE.settings.preloadCount = n; preload.value = n; saveSettings();
@@ -759,7 +1027,7 @@
             GM_xmlhttpRequest({
                 method: "GET", url: HEALTH_URL, timeout: 5000,
                 onload: (r) => { try { setStatus(JSON.parse(r.responseText).ok ? "Server OK." : "Server responded but ok=false."); } catch { setStatus("Non-JSON from server."); } },
-                onerror: () => setStatus("Server unreachable — start ocr_server.py."),
+                onerror: () => setStatus("Server unreachable — start server/ocr_server.py."),
                 ontimeout: () => setStatus("Server timed out."),
             });
         };

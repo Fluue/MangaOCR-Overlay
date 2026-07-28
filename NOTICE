@@ -9,7 +9,7 @@ Tampermonkey userscripts) is original work released under the MIT License
 1. Descramble algorithm — derived work (Apache License 2.0)
 -------------------------------------------------------------------------------
 The mangafire.to tile-descramble algorithm implemented in:
-    - descramble.py
+    - server/descramble.py
     - MangaFireOCR.user.js  (the in-canvas descramble)
 
 is DERIVED from the Tachiyomi/Mihon MangaFire extension:
@@ -34,6 +34,8 @@ under its own license held by its respective authors:
                         (trained text-block detector + line splitting)
     - manga-ocr         https://github.com/kha-white/manga-ocr
                         (Japanese manga text recognition model)
+    - Baberu OCR        https://huggingface.co/genshiai-daichi/baberu-ocr
+                        (optional ONNX manga-text recognition model; Apache-2.0)
     - comic-text-detector weights
                         from manga-image-translator
                         https://github.com/zyddnys/manga-image-translator

@@ -73,7 +73,7 @@ cat <<EOF
 
     source "$VENV_DIR/bin/activate"
     cd "$PROJECT_DIR"
-    OCR_BATCH_SIZE=48 python ocr_server.py        # 8766 = what the userscripts target
+    OCR_BATCH_SIZE=48 python server/ocr_server.py # 8766 = what the userscripts target
 
 The log should read: BatchedMangaPageOcr ready (device=cuda, ...).
 The browser still hits 127.0.0.1:8766 — WSL2 forwards localhost, so neither
