@@ -1,4 +1,7 @@
 flask==3.0.3
+# /ocr fetches image_url itself for CDNs the browser cannot hand over
+requests==2.34.2
+certifi==2026.6.17
 pillow==10.4.0
 opencv-python==4.10.0.84
 numpy==1.26.4

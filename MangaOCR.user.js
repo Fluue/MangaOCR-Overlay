@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MangaOCR
 // @namespace    local.manga-ocr
-// @version      2.6.8
+// @version      2.8.3
 // @description  Auto OCRs manga images through a local Python server and injects selectable Japanese text overlays for Yomitan. Draggable/minimizable panel + optional OCR-result cache + background read-ahead preloading.
 // @match        *://*/*
 // @grant        GM_addStyle
@@ -17,19 +17,25 @@
 (() => {
     "use strict";
 
-    // MangaFire needs its dedicated descramble-aware userscript. Running this
-    // generic image OCR alongside it causes duplicate requests and overlays.
+    // mangafire has its own descramble-aware userscript
     if (/(^|\.)mangafire\.to$/i.test(location.hostname)) return;
 
     const SERVER_URL = "http://127.0.0.1:8766/ocr";
     const HEALTH_URL = "http://127.0.0.1:8766/health";
     const BABERU_INSTALL_URL = "http://127.0.0.1:8766/models/baberu/install";
-    // Keep vertical selectable text inside mokuro's measured boxes while
-    // preserving the detector's column spacing.
+    // keeps vertical text inside mokuro's measured boxes
     const VERTICAL_TEXT_SCALE = 0.94;
+    // one page's worth of OCR; the server bands a tall strip, so allow one per band
+    const OCR_TIMEOUT_MS = 60000;
+    const OCR_MAX_TIMEOUT_MS = 20 * 60000;
+    // the server is often started after the page, so failed images wait for it
+    const SERVER_RETRY_MS = 4000;
+    // site chrome and thumbnails are never manga pages
+    const MIN_SOURCE_IMAGE_PX = 300;
 
     // whitelist mode leaves other sites dormant
     const GUI_WHITELIST = [
+        "rawlazy.io",
         // add hosts here
         // "example.com",
     ];
@@ -58,7 +64,7 @@
 
     const CACHE_KEY = "jp_ocr_yomitan_cache";
     // invalidates persistent OCR from older script/model versions
-    const CACHE_VERSION = "2.6.0";
+    const CACHE_VERSION = "2.8.0";
     const CACHE_MAX_ENTRIES = 600;
     const CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
@@ -73,6 +79,7 @@
         knownSrc: new WeakMap(),  // img element -> last resolved real (non-placeholder) src
         preloading: new Set(),    // cache keys currently being warmed in the background
         preloadGeneration: 0,     // invalidates queued preloads when a page needs OCR
+        serverWatchTimer: null,   // set while waiting for an unreachable server
     };
 
     GM_addStyle(`
@@ -359,12 +366,23 @@
             background: transparent;
             border: 0;
             overflow: visible;
-            /* The server preserves the detector's real line boundaries. */
             white-space: pre;
             font-family: "Noto Sans JP", "Yu Gothic", "Meiryo", sans-serif;
             line-height: 1;
             writing-mode: vertical-rl;
             text-orientation: upright;
+            /* the host page's own text rules inherit into the overlay and
+               widen every glyph cell, so reset the ones that change advance */
+            letter-spacing: normal !important;
+            word-spacing: normal !important;
+            font-variant: normal !important;
+            font-feature-settings: normal !important;
+            font-weight: normal !important;
+            font-style: normal !important;
+            font-kerning: auto !important;
+            text-transform: none !important;
+            text-indent: 0 !important;
+            direction: ltr !important;
         }
 
         .jp-ocr-yomitan-text.horizontal {
@@ -430,6 +448,22 @@
                 ontimeout: () => reject(new Error("Server request timed out.")),
             });
         });
+    }
+
+    // the panel should say where OCR actually runs, not which package is installed
+    const PROVIDER_LABELS = {
+        CUDAExecutionProvider: "GPU (CUDA)",
+        DmlExecutionProvider: "GPU (DirectML)",
+        MIGraphXExecutionProvider: "GPU (MIGraphX)",
+        ROCMExecutionProvider: "GPU (ROCm)",
+        CPUExecutionProvider: "CPU",
+    };
+
+    function serverSummary(health) {
+        const baberu = health.models?.["baberu-ocr"];
+        const provider = baberu?.active_provider;
+        const baberuLabel = provider ? `, Baberu ${PROVIDER_LABELS[provider] || provider}` : "";
+        return `device ${health.device}${baberuLabel}`;
     }
 
     function activateOcrModel(model, selector) {
@@ -581,8 +615,16 @@
             if (generation !== STATE.preloadGeneration) { releaseRequestSlot(); return; }
             if (cacheGet(key)) { releaseRequestSlot(); return; }
             try {
-                const blob = await fetchImageAsBlob(sourceUrlForCacheKey(key));
-                const result = await sendImageToOcrServer(blob, modelForCacheKey(key));
+                const url = sourceUrlForCacheKey(key);
+                let blob = null;
+                try {
+                    blob = await fetchImageAsBlob(url);
+                } catch {
+                    // same CDN limits as processImage; let the server fetch it
+                }
+                const result = blob
+                    ? await sendImageToOcrServer(blob, modelForCacheKey(key))
+                    : await sendUrlToOcrServer(url, modelForCacheKey(key));
                 if (result && result.ok) cacheSet(key, result);
             } finally {
                 releaseRequestSlot();
@@ -608,8 +650,7 @@
         if (!state) return true;
         const key = cacheKeyFor(src);
         if (state === "processing") return false;
-        // Do not repeatedly retry a failed image on every mutation/scroll. A
-        // changed source is still picked up automatically, and Run now retries it.
+        // failed images wait for a changed source or an explicit "OCR now"
         if (state === "error") return img.dataset.jpOcrSrc !== key && !!img.dataset.jpOcrSrc;
         return key != null && img.dataset.jpOcrSrc !== key;
     }
@@ -679,7 +720,7 @@
                 <section class="jp-ocr-section jp-ocr-card">
                     <div class="jp-ocr-whitelist-header">
                         <button id="jp-ocr-whitelist-collapse" class="jp-ocr-whitelist-disclosure" type="button" aria-controls="jp-ocr-whitelist-content" aria-expanded="true"><span class="jp-ocr-disclosure-indicator">&#9656;</span><span>Whitelist mode</span></button>
-                        <label class="jp-ocr-toggle-row" style="padding:3px 4px"><span class="jp-ocr-help">Enable</span><input id="jp-ocr-whitelist-mode" type="checkbox" aria-label="Enable whitelist mode"></label>
+                        <label class="jp-ocr-toggle-row" style="padding:3px 4px"><input id="jp-ocr-whitelist-mode" type="checkbox" aria-label="Enable whitelist mode"></label>
                     </div>
                     <div id="jp-ocr-whitelist-content" class="jp-ocr-whitelist-content">
                         <p class="jp-ocr-help">Only activate MangaOCR on listed sites.</p>
@@ -827,7 +868,7 @@
                     try {
                         const data = JSON.parse(response.responseText);
                         if (data.ok) {
-                            setStatus(`Server OK: ${data.service} on port ${data.port}`);
+                            setStatus(`Server OK: ${serverSummary(data)} (port ${data.port})`);
                         } else {
                             setStatus(`Server responded but ok=false: ${response.responseText.slice(0, 80)}`);
                         }
@@ -1010,7 +1051,7 @@
 
     function getVisibleImageCandidates(force) {
         const all = Array.from(document.images);
-        const rejected = { noSrc: 0, alreadyDone: 0, noHost: 0, offScreen: 0 };
+        const rejected = { noSrc: 0, tooSmall: 0, alreadyDone: 0, failed: 0, inFlight: 0, noHost: 0, offScreen: 0 };
         const passing = [];
 
         for (const img of all) {
@@ -1020,8 +1061,31 @@
                 continue;
             }
 
+            // Site chrome is small either intrinsically (a logo) or on screen (a
+            // 30px spinner that is a 512px GIF); a manga page is big both ways.
+            // Checking the laid-out box matters because findHostElement lets a
+            // small image borrow a big ancestor's size, which is how a loading
+            // spinner ends up looking like a page worth reading.
+            // Each axis is judged on its own, because a zero means "not measured
+            // yet", not "small": before its source loads, <img width=30> measures
+            // 30x0 and a page image with no width attribute measures 0x0. Only
+            // the second of those may go on to borrow an ancestor.
+            const box = img.getBoundingClientRect();
+            const tooSmall =
+                (img.naturalWidth  > 0 && img.naturalWidth  < MIN_SOURCE_IMAGE_PX) ||
+                (img.naturalHeight > 0 && img.naturalHeight < MIN_SOURCE_IMAGE_PX) ||
+                (box.width  > 0 && box.width  < STATE.settings.minHostWidth) ||
+                (box.height > 0 && box.height < STATE.settings.minHostHeight);
+            if (tooSmall) {
+                rejected.tooSmall++;
+                continue;
+            }
+
             if (!force && !needsImgOcr(img, src)) {
-                rejected.alreadyDone++;
+                const state = img.getAttribute("data-jp-ocr-state");
+                if (state === "error") rejected.failed++;
+                else if (state === "processing") rejected.inFlight++;
+                else rejected.alreadyDone++;
                 continue;
             }
 
@@ -1045,7 +1109,10 @@
         if (passing.length === 0) {
             const parts = [`Found ${all.length} img(s).`];
             if (rejected.noSrc)      parts.push(`${rejected.noSrc} no src.`);
+            if (rejected.tooSmall)   parts.push(`${rejected.tooSmall} too small.`);
             if (rejected.alreadyDone) parts.push(`${rejected.alreadyDone} already OCR'd.`);
+            if (rejected.failed)     parts.push(`${rejected.failed} failed earlier (Ctrl+Shift+O retries).`);
+            if (rejected.inFlight)   parts.push(`${rejected.inFlight} still in progress.`);
             if (rejected.noHost)     parts.push(`${rejected.noHost} no visible host container.`);
             if (rejected.offScreen)  parts.push(`${rejected.offScreen} off-screen.`);
             setStatus(parts.join(" "));
@@ -1067,8 +1134,7 @@
 
         for (const candidate of candidates) await processImage(candidate);
 
-        // processImage leaves a useful success or error message. Do not replace
-        // it with the generic enabled message as soon as the queue finishes.
+        // keep processImage's own message instead of the generic one
     }
 
     async function processImage({ img, src, host }) {
@@ -1098,11 +1164,24 @@
             }
 
             setStatus(`Fetching image…`);
-            const blob = await fetchImageAsBlob(src);
-            console.log(`[JP OCR] blob: ${blob.size} bytes`);
+            let blob = null;
+            try {
+                blob = await fetchImageAsBlob(src);
+                console.log(`[JP OCR] blob: ${blob.size} bytes`);
+            } catch (fetchError) {
+                console.warn(`[JP OCR] direct fetch failed (${fetchError.message}); letting the server fetch it`);
+            }
 
-            setStatus(`Sending ${Math.round(blob.size / 1024)} KB to OCR server…`);
-            const result = await sendImageToOcrServer(blob, modelForCacheKey(cacheKey));
+            const timeout = ocrTimeoutFor(img);
+            const model = modelForCacheKey(cacheKey);
+            let result;
+            if (blob) {
+                setStatus(`Sending ${Math.round(blob.size / 1024)} KB to OCR server…`);
+                result = await sendImageToOcrServer(blob, model, timeout);
+            } else {
+                setStatus("Image unreadable from here — server is fetching it…");
+                result = await sendUrlToOcrServer(src, model, timeout);
+            }
             console.log(`[JP OCR] response: ok=${result.ok} items=${result.items?.length ?? "n/a"}`);
 
             if (!result.ok) throw new Error(result.error || "OCR server returned an error.");
@@ -1120,11 +1199,37 @@
             preloadAhead(img);
         } catch (error) {
             console.error("[JP OCR] failed:", error);
-            setStatus(`Error: ${error.message}`);
             img.setAttribute("data-jp-ocr-state", "error");
+            if (error.serverDown) watchForServer();
+            else setStatus(`Error: ${error.message}`);
         } finally {
             releaseRequestSlot();
         }
+    }
+
+    // the server may be started after the page loaded; poll until it answers so
+    // images that failed while it was down are not stuck in the error state
+    function watchForServer() {
+        setStatus("OCR server unreachable — retrying when it comes back.", true);
+        if (STATE.serverWatchTimer) return;
+
+        const tick = async () => {
+            try {
+                await serverJson(HEALTH_URL);
+                STATE.serverWatchTimer = null;
+                retryFailedImages();
+            } catch {
+                STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
+            }
+        };
+        STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
+    }
+
+    function retryFailedImages() {
+        const failed = document.querySelectorAll('img[data-jp-ocr-state="error"]');
+        failed.forEach((img) => img.removeAttribute("data-jp-ocr-state"));
+        setStatus(failed.length ? `OCR server is back — retrying ${failed.length} image(s)…` : "OCR server is back.");
+        scanVisibleImages(false);
     }
 
     function imageStillMatches(img, key) {
@@ -1151,17 +1256,40 @@
         });
     }
 
-    function sendImageToOcrServer(blob, model = STATE.settings.ocrModel) {
+    // a merged chapter strip is OCR'd band by band, so it needs band-many pages of time
+    function ocrTimeoutFor(img) {
+        if (!img || !img.naturalWidth || !img.naturalHeight) return OCR_TIMEOUT_MS;
+        const bands = Math.max(1, Math.round(img.naturalHeight / (img.naturalWidth * 1.5)));
+        return Math.min(OCR_MAX_TIMEOUT_MS, OCR_TIMEOUT_MS * bands);
+    }
+
+    function sendImageToOcrServer(blob, model = STATE.settings.ocrModel, timeout = OCR_TIMEOUT_MS) {
         const form = new FormData();
         form.append("image", blob, "page.png");
         form.append("model", model);
+        return postOcrForm(form, timeout);
+    }
 
+    // Some CDNs cannot be read from here at all: rawlazy's serves its images
+    // over a chain missing an intermediate, which a browser repairs by chasing
+    // the certificate's AIA link but GM_xmlhttpRequest does not, and it sends no
+    // CORS header either, so fetch() and canvas are out too. The server can
+    // fetch such a URL itself - it repairs the chain the way a browser would.
+    function sendUrlToOcrServer(url, model = STATE.settings.ocrModel, timeout = OCR_TIMEOUT_MS) {
+        const form = new FormData();
+        form.append("image_url", url);
+        form.append("referer", location.href);
+        form.append("model", model);
+        return postOcrForm(form, timeout);
+    }
+
+    function postOcrForm(form, timeout) {
         return new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
                 method: "POST",
                 url: SERVER_URL,
                 data: form,
-                timeout: 60000,
+                timeout,
                 onload: (response) => {
                     try {
                         resolve(JSON.parse(response.responseText));
@@ -1169,8 +1297,8 @@
                         reject(new Error(`Server returned non-JSON: ${response.responseText.slice(0, 100)}`));
                     }
                 },
-                onerror:  () => reject(new Error("Network error reaching OCR server")),
-                ontimeout: () => reject(new Error("OCR server request timed out after 60s")),
+                onerror:  () => reject(Object.assign(new Error("Network error reaching OCR server"), { serverDown: true })),
+                ontimeout: () => reject(new Error(`OCR server request timed out after ${Math.round(timeout / 1000)}s`)),
             });
         });
     }
@@ -1195,7 +1323,11 @@
         const scaleX = displayRect.width  / result.ocr_width;
         const scaleY = displayRect.height / result.ocr_height;
 
-        for (const item of result.items) {
+        // a small box drawn under a bigger one can never be hovered, so the
+        // biggest boxes go down first and the smallest end up on top
+        const items = [...result.items].sort((a, b) => (b.w * b.h) - (a.w * a.h));
+
+        for (const item of items) {
             const text = String(item.text || "").trim();
             if (!text) continue;
 
@@ -1239,8 +1371,7 @@
                 node.style.lineHeight = String(cssLineHeight);
             }
             if (isVertical && text.split("\n").length === 1) {
-                // vertical-rl otherwise anchors a lone column on the right of
-                // a wide detector box; centre it without changing tight boxes.
+                // vertical-rl anchors a lone column on the right; centre it
                 node.style.paddingRight = `${Math.max(0, (w - fontSize) / 2)}px`;
             }
             layer.appendChild(node);
@@ -1258,7 +1389,7 @@
         context.font = `${fontSize}px "Noto Sans JP", "Yu Gothic", "Meiryo", sans-serif`;
         const textWidth = Math.max(1, ...lines.map((line) => context.measureText(line).width));
         const textHeight = Math.max(1, fontSize * lines.length);
-        // Reserve the hover padding so the visible text stays inside the box.
+        // leave room for the hover padding
         const availableWidth = Math.max(1, width - 4);
         const availableHeight = Math.max(1, height - 4);
         return fontSize * Math.min(1, availableWidth / textWidth, availableHeight / textHeight);
@@ -1350,6 +1481,16 @@
             const panel = document.querySelector("#jp-ocr-yomitan-panel");
             if (panel) applyPanelPosition(panel, STATE.settings.panelCollapsed);
         }, { passive: true });
+
+        // A reader that appends <img>s with no width/height has NO layout until
+        // they load: the pages measure 0x0 and their container has no height, so
+        // the first scan sees nothing to OCR. "load" does not bubble, so catch it
+        // on the way down. Without this, nothing is read until a scroll happens
+        // to rescan - which is exactly what "it starts working if I scroll"
+        // meant on rawlazy, where the reader injects the chapter on a click.
+        document.addEventListener("load", (event) => {
+            if (event.target instanceof HTMLImageElement) scheduleScan();
+        }, true);
 
         STATE.observer = new MutationObserver(() => scheduleScan());
         STATE.observer.observe(document.documentElement, { childList: true, subtree: true });

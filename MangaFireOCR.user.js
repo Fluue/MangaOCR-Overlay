@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MangaFire OCR
 // @namespace    local.mangafire-ocr
-// @version      2.1.14
+// @version      2.1.17
 // @description  Descrambles mangafire.to page images and OCRs them through the local Python server so Yomitan can read the Japanese text. Works around the site's blocked devtools and scrambled images. Draggable/minimizable panel + optional OCR-result cache.
 // @match        *://mangafire.to/*
 // @match        *://*.mangafire.to/*
@@ -29,9 +29,10 @@
 
     const PIECE_SIZE = 200;
     const MIN_SPLIT_COUNT = 5;
-    // The current reader's rendered text runs a little larger than mokuro's
-    // source-pixel estimate. Keep the selectable glyphs inside their boxes.
+    // keeps vertical text inside mokuro's measured boxes
     const VERTICAL_TEXT_SCALE = 0.94;
+    // the server is often started after the reader, so failed pages wait for it
+    const SERVER_RETRY_MS = 4000;
 
     const DEFAULT_SETTINGS = {
         enabled: true,
@@ -54,7 +55,7 @@
 
     const CACHE_KEY = "mf_ocr_cache";
     // invalidates persistent OCR from older script/model versions
-    const CACHE_VERSION = "2.7.0";
+    const CACHE_VERSION = "2.8.0";
     const CACHE_MAX_ENTRIES = 600;
     const CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
@@ -89,6 +90,7 @@
         preloading: new Set(),
         preloadGeneration: 0,
         lastImageDiagnostic: "",
+        serverWatchTimer: null,   // set while waiting for an unreachable server
     };
 
     // capture URL-to-offset mappings from the reader response
@@ -267,9 +269,7 @@
     }
 
     async function fetchPageBitmap(url) {
-        // Current MangaFire reader images explicitly permit CORS. Fetching in
-        // the page context follows the same request path that renders the
-        // visible image in Firefox, unlike an extension-context GM request.
+        // a page-context fetch takes the same path the reader itself uses
         const response = await window.fetch(url, {
             method: "GET",
             mode: "cors",
@@ -305,9 +305,7 @@
     async function fetchBitmap(url) {
         try {
             const bitmap = await fetchPageBitmap(url);
-            // A non-black page should never decode to a fully black 12x12
-            // sample. Treat that as a bad transport result and try the legacy
-            // extension request once instead.
+            // an all-black decode means a bad transport, not a black page
             const diagnostic = bitmapDiagnostics.get(bitmap);
             if (diagnostic && diagnostic.brightness != null && diagnostic.brightness <= 1) {
                 releaseBitmap(bitmap);
@@ -321,8 +319,7 @@
     }
 
     function getReaderElements() {
-        // MangaFire's current React reader renders direct page images with
-        // these classes. Prefer them over generic page/thumbnail images.
+        // the React reader's own page images; preferred over thumbnails
         const modernReaderImages = [...document.querySelectorAll("img.reader-img, img.reader-swiper__img")];
         const els = modernReaderImages.length > 0
             ? modernReaderImages
@@ -359,8 +356,7 @@
         const src = el.currentSrc || el.src || el.dataset.src || "";
         if (!src || src.startsWith("data:")) throw new Error("img has no usable src");
         const key = stripHash(src);
-        // Preserve the original script's working fallback. Some MangaFire
-        // reader variants expose a usable page image without API metadata.
+        // reader variants without captured metadata still work at offset 0
         const offset = STATE.offsets.has(key) ? STATE.offsets.get(key) : 0;
         const bitmap = await fetchBitmap(src);
         const canvas = descrambleToCanvas(bitmap, offset);
@@ -390,7 +386,7 @@
         const form = new FormData();
         form.append("image", blob, "page.jpg");
         form.append("model", model);
-        // Temporary server-side capture for diagnosing the current reader.
+        // temporary server-side capture for diagnosing the reader
         form.append("debug_capture", "mangafire");
         if (debugSource) form.append("debug_source", debugSource);
         return new Promise((resolve, reject) => {
@@ -403,7 +399,7 @@
                     try { resolve(JSON.parse(r.responseText)); }
                     catch { reject(new Error("server returned non-JSON: " + r.responseText.slice(0, 120))); }
                 },
-                onerror: () => reject(new Error("cannot reach OCR server — is server/ocr_server.py running?")),
+                onerror: () => reject(Object.assign(new Error("cannot reach OCR server — is server/ocr_server.py running?"), { serverDown: true })),
                 ontimeout: () => reject(new Error("OCR server timed out")),
             });
         });
@@ -453,7 +449,10 @@
         const sy = dr.height / result.ocr_height;
         const fontScale = (sx + sy) / 2;
 
-        for (const item of result.items) {
+        // the biggest boxes go down first so a nested small box stays on top
+        const items = [...result.items].sort((a, b) => (b.w * b.h) - (a.w * a.h));
+
+        for (const item of items) {
             const text = String(item.text || "").replace(/\s+$/g, "");
             if (!text) continue;
             const vertical = item.vertical != null ? item.vertical : (STATE.settings.orientation === "vertical");
@@ -484,8 +483,7 @@
                 node.style.lineHeight = String(cssLineHeight);
             }
             if (vertical && text.split("\n").length === 1) {
-                // vertical-rl places a lone column on the physical right. Centre
-                // it in a wide detector box; tight boxes naturally remain put.
+                // vertical-rl anchors a lone column on the right; centre it
                 node.style.paddingRight = `${Math.max(0, (w - fontPx) / 2)}px`;
             }
             layer.appendChild(node);
@@ -501,7 +499,7 @@
         context.font = `${fontSize}px "Noto Sans JP", "Yu Gothic", "Meiryo", sans-serif`;
         const textWidth = Math.max(1, ...lines.map((line) => context.measureText(line).width));
         const textHeight = Math.max(1, fontSize * lines.length);
-        // Reserve the hover padding so the visible text stays inside the box.
+        // leave room for the hover padding
         const availableWidth = Math.max(1, width - 4);
         const availableHeight = Math.max(1, height - 4);
         return fontSize * Math.min(1, availableWidth / textWidth, availableHeight / textHeight);
@@ -512,8 +510,7 @@
         const columns = Math.max(1, lines.length);
         const longestLine = Math.max(1, ...lines.map((line) => [...line].length));
         const columnGap = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 1;
-        // Japanese upright glyphs consume approximately one em per character;
-        // cap both the vertical run and its columns within mokuro's box.
+        // roughly one em per upright Japanese glyph
         const widthLimit = Math.max(1, width - 2) / (columns * columnGap);
         const heightLimit = Math.max(1, height - 2) / longestLine;
         return Math.min(fontSize, widthLimit, heightLimit);
@@ -522,8 +519,7 @@
     function fitVerticalLineHeight(text, width, fontSize, sourceFontSize, lineHeight) {
         if (!Number.isFinite(lineHeight) || lineHeight <= 0 || fontSize <= 0) return lineHeight;
         const columns = Math.max(1, text.split("\n").length);
-        // Preserve the detector's absolute column gap after shrinking glyphs,
-        // but never expand the columns beyond the detected box.
+        // keep the detector's absolute gap, but never wider than the box
         const preservedGap = lineHeight * (sourceFontSize / fontSize);
         const widthLimit = Math.max(1, width - 2) / (columns * fontSize);
         return Math.max(1, Math.min(preservedGap, widthLimit));
@@ -567,10 +563,36 @@
         } catch (e) {
             console.error("[MF OCR]", e);
             el.dataset.mfOcrState = "error";
-            setStatus("Error: " + e.message);
+            if (e.serverDown) watchForServer();
+            else setStatus("Error: " + e.message);
         } finally {
             releaseRequestSlot();
         }
+    }
+
+    // the server is often started after the reader; poll until it answers so
+    // pages that failed while it was down are not stuck in the error state
+    function watchForServer() {
+        setStatus("OCR server unreachable — retrying when it comes back.");
+        if (STATE.serverWatchTimer) return;
+
+        const tick = async () => {
+            try {
+                await serverJson(HEALTH_URL);
+                STATE.serverWatchTimer = null;
+                retryFailedPages();
+            } catch {
+                STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
+            }
+        };
+        STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
+    }
+
+    function retryFailedPages() {
+        const failed = document.querySelectorAll('[data-mf-ocr-state="error"]');
+        failed.forEach((el) => el.removeAttribute("data-mf-ocr-state"));
+        setStatus(failed.length ? `OCR server is back — retrying ${failed.length} page(s)…` : "OCR server is back.");
+        scan(false);
     }
 
     async function scan(force) {
@@ -595,8 +617,7 @@
         if (!state) return true;
         const key = cacheKeyFor(el);
         if (state === "processing") return false;
-        // Retry a different page URL automatically, but leave a failed page for
-        // the explicit "OCR visible page(s) now" retry button.
+        // failed pages wait for a changed URL or an explicit "OCR now"
         if (state === "error") return el.dataset.mfOcrSrc !== key && !!el.dataset.mfOcrSrc;
         return key != null && el.dataset.mfOcrSrc !== key;
     }
@@ -708,6 +729,22 @@
                 ontimeout: () => reject(new Error("Server request timed out.")),
             });
         });
+    }
+
+    // the panel should say where OCR actually runs, not which package is installed
+    const PROVIDER_LABELS = {
+        CUDAExecutionProvider: "GPU (CUDA)",
+        DmlExecutionProvider: "GPU (DirectML)",
+        MIGraphXExecutionProvider: "GPU (MIGraphX)",
+        ROCMExecutionProvider: "GPU (ROCm)",
+        CPUExecutionProvider: "CPU",
+    };
+
+    function serverSummary(health) {
+        const baberu = health.models?.["baberu-ocr"];
+        const provider = baberu?.active_provider;
+        const baberuLabel = provider ? `, Baberu ${PROVIDER_LABELS[provider] || provider}` : "";
+        return `device ${health.device}${baberuLabel}`;
     }
 
     function activateOcrModel(model, selector) {
@@ -943,9 +980,15 @@
             .mf-ocr-layer.hidden{display:none;}
             .mf-ocr-text{position:absolute;box-sizing:border-box;pointer-events:auto;user-select:text;
                 -webkit-user-select:text;color:transparent;background:transparent;border:0;overflow:visible;
-                /* The server preserves the detector's real line boundaries. */
                 white-space:pre;writing-mode:vertical-rl;text-orientation:upright;line-height:1;
-                font-family:"Noto Sans JP","Yu Gothic","Meiryo",sans-serif;}
+                font-family:"Noto Sans JP","Yu Gothic","Meiryo",sans-serif;
+                /* the host page's own text rules inherit into the overlay and
+                   widen every glyph cell, so reset the ones that change advance */
+                letter-spacing:normal!important;word-spacing:normal!important;
+                font-variant:normal!important;font-feature-settings:normal!important;
+                font-weight:normal!important;font-style:normal!important;
+                font-kerning:auto!important;text-transform:none!important;
+                text-indent:0!important;direction:ltr!important;}
             .mf-ocr-text.horizontal{writing-mode:horizontal-tb;text-orientation:mixed;}
             .mf-ocr-layer.show-outlines .mf-ocr-text{outline:1px dashed rgba(88,145,255,.65);outline-offset:-1px;}
             .mf-ocr-text:hover{color:#000;background:rgba(255,255,210,.92);border:1px solid rgba(60,120,255,.9);
@@ -1026,7 +1069,12 @@
             setStatus("Testing server…");
             GM_xmlhttpRequest({
                 method: "GET", url: HEALTH_URL, timeout: 5000,
-                onload: (r) => { try { setStatus(JSON.parse(r.responseText).ok ? "Server OK." : "Server responded but ok=false."); } catch { setStatus("Non-JSON from server."); } },
+                onload: (r) => {
+                    try {
+                        const health = JSON.parse(r.responseText);
+                        setStatus(health.ok ? `Server OK: ${serverSummary(health)}.` : "Server responded but ok=false.");
+                    } catch { setStatus("Non-JSON from server."); }
+                },
                 onerror: () => setStatus("Server unreachable — start server/ocr_server.py."),
                 ontimeout: () => setStatus("Server timed out."),
             });

@@ -25,6 +25,25 @@ RX 7900 XTX + Core i7-10700K)
     + one-time ~31s warmup at server start (ROCm compiles kernels, then caches)
 
 -------------------------------------------------------------------------------
+IF THE DRIVER REQUIREMENT BLOCKS YOU: BABERU + DIRECTML
+-------------------------------------------------------------------------------
+The Adrenalin floor below is the single biggest barrier to this path. If you
+cannot or will not meet it, there is a lighter AMD-GPU option that has nothing to
+do with ROCm: the optional Baberu OCR model runs on DirectML (DX12), which needs
+only a normal display driver.
+
+    setup-cpu.bat   (once)      then   run-cpu.bat      then pick Model: Baberu OCR
+
+The server no longer needs the ROCm env just to notice your card: when torch
+reports no GPU it reads the display adapter from the registry and installs
+onnxruntime-directml anyway. Measured on an RX 7900 XTX, per page: the Baberu
+recognizer takes ~525 ms on DirectML against ~2,030 ms on the CPU runtime
+(~3.9x). Caveat: only the recognizer moves. The text DETECTOR is PyTorch, so
+without ROCm it stays on the CPU (~0.1 s/page with ROCm, ~0.3-0.9 s/page without,
+depending on the torch build), and the default Manga OCR model is pure PyTorch
+and still needs this ROCm path for GPU work.
+
+-------------------------------------------------------------------------------
 PREREQUISITES
 -------------------------------------------------------------------------------
 - A ROCm-supported AMD GPU. Developed/tested on the Radeon RX 7900 XTX (gfx1100);

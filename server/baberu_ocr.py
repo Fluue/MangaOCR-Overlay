@@ -80,14 +80,13 @@ class BaberuOnnxOcr:
         if not self.providers:
             raise RuntimeError(f"No usable ONNX Runtime provider is installed (available: {available}).")
         if self.providers[0] == "CUDAExecutionProvider" and hasattr(ort, "preload_dlls"):
-            # The server already imports PyTorch, but this also handles CUDA DLL
-            # discovery in ONNX Runtime installations without a full CUDA toolkit.
+            # finds the CUDA DLLs without a full CUDA toolkit installed
             ort.preload_dlls()
 
         options = ort.SessionOptions()
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         if self.providers[0] == "DmlExecutionProvider":
-            # Required by ONNX Runtime's DirectML execution provider.
+            # required by the DirectML provider
             options.enable_mem_pattern = False
             options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         create_session = lambda path: ort.InferenceSession(
@@ -112,7 +111,7 @@ class BaberuOnnxOcr:
         position = vision_embeds.shape[1] + 1
 
         for _ in range(max_new_tokens):
-            # The model author's published greedy-decoding settings.
+            # the model author's published greedy-decoding settings
             for token in set(sequence):
                 score = logits[token]
                 logits[token] = score * 1.2 if score < 0 else score / 1.2

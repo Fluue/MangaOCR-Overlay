@@ -57,21 +57,77 @@ server/ocr_server.py
     Endpoints:
       GET  /health -> {"ok": true, "device": "cpu"/"cuda...", "ocr_batch_size",
                        model availability/install status, ...}
-      POST /ocr    -> multipart form, field "image" (the page as PNG/JPEG bytes);
-                       optional "model" is "manga-ocr" (default) or "baberu-ocr"
+      POST /ocr    -> multipart form, field "image" (the page as PNG/JPEG bytes)
+                       OR field "image_url" for the server to fetch itself, with
+                       an optional "referer"; optional "model" is "manga-ocr"
+                       (default) or "baberu-ocr"
                    -> {"ok": true, "ocr_width", "ocr_height",
                        "items":[{text,x,y,w,h,vertical,font_size,line_height,confidence}]}
       POST /models/baberu/install -> starts the one-time Baberu download/install.
+    IMAGES THE BROWSER WILL NOT HAND OVER ("image_url"): rawlazy's CDN
+    (p1.pubg-img.si:183) sends only its leaf certificate and omits the
+    intermediate. A browser repairs that by fetching the issuer named in the
+    certificate's Authority Information Access extension, so the page displays
+    fine, but GM_xmlhttpRequest does not chase AIA and fails with a bare network
+    error. The same host sends no CORS header either, so fetch() cannot read it
+    and a canvas drawn from the <img> is tainted -- there is NO way to get those
+    bytes in the page. So the userscript falls back to handing the server the
+    URL, and fetch_image_url() downloads it here.
+    On an SSL error that fetch retries once through repaired_ca_bundle(): connect
+    unverified, read the leaf, pull the caIssuers URL straight out of the DER
+    (ca_issuer_url -- a hand-rolled 10-byte OID scan, because "cryptography" is
+    not a dependency), download the intermediate, and append it to certifi's
+    roots. Hostname, expiry and signature checks all still apply to the retry.
+    What is conceded is that the intermediate arrives over plain HTTP, exactly as
+    it does for a browser, and is trusted on that basis; see todo.md.
+    Downloads are capped at 64 MB and http(s) only. The endpoint will fetch any
+    URL it is given, which is fine for a server bound to 127.0.0.1 but is the
+    reason it should stay bound there.
+
+    UNDECODABLE UPLOADS: mokuro reads pages with cv2.imread, which returns None
+    for formats Pillow handles fine -- animated GIF above all. A loading spinner
+    reaching /ocr therefore used to raise InvalidImage and answer HTTP 500. Now
+    the first InvalidImage re-encodes the file through Pillow (flatten_for_opencv:
+    first frame, RGB, PNG) and retries once, and only a file NO decoder can read
+    is refused, as HTTP 415 with a plain message instead of a 500 traceback. The
+    userscript's chrome filter should keep spinners away from here in the first
+    place; this is the backstop for whatever it misses.
     Coordinates are in the *source image's* pixel space; x,y = top-left of the
     text block, w,h = its size, text uses "\n" between detected lines.
     confidence is currently null: mokuro/manga-ocr does not provide a calibrated
     per-block score, and the server never filters text by confidence.
+    TALL IMAGES: some sites serve a whole chapter as ONE merged strip (rawlazy
+    ships e.g. a single 1114x32000 JPEG holding 20 pages). The detector only ever
+    sees a 1024px square, so such a strip would shrink to unreadable noise. Any
+    image taller than 2.2x its width is therefore OCR'd in page-sized bands
+    (band_bounds/ocr_in_bands) and each band's blocks are lifted back into strip
+    coordinates. A cut is snapped to the flattest row near it -- on a merged
+    strip that is the blank separator between two pages, so nothing is split. If
+    no blank row exists (a webtoon-style continuous strip) the bands overlap
+    ~6% instead and a block found twice in the seam is kept once, preferring the
+    untruncated copy. The response shape is unchanged: one item list in
+    source-image pixels.
 
 server/baberu_ocr.py
     Local ONNX recognizer for the optional Baberu model. The first-use installer
-    downloads it to .models/baberu-ocr and chooses CUDA on NVIDIA, DirectML on
-    Windows AMD GPUs, or CPU if no suitable GPU runtime is available. Set
-    BABERU_PROVIDER to cpu/cuda/directml/migraphx/rocm to override auto-choice.
+    downloads it to .models/baberu-ocr and picks a runtime: CUDA on NVIDIA,
+    DirectML on Windows, CPU otherwise.
+    ROCm IS NEVER USED BY BABERU ON WINDOWS. DirectML is a separate DX12 stack,
+    and it needs only a DX12 driver -- no ROCm wheels, no Adrenalin version
+    floor. Runtime selection used to ask torch what hardware it saw, which meant
+    an AMD card was invisible unless you had built the ROCm env; the ROCm install
+    was acting purely as a GPU detector for a path that does not use it. Now,
+    when torch reports no GPU, desired_baberu_runtime() falls back to
+    dx12_gpu_adapter() (server/ocr_server.py), which reads the display adapter
+    straight out of the registry and still picks DirectML. So Baberu runs on the
+    GPU in the plain CPU env (.venv) too. If the session then fails to bind (no
+    DX12 device, ancient driver) the server logs it and falls back to CPU.
+    Set BABERU_PROVIDER to cpu/cuda/directml/migraphx/rocm to override the
+    auto-choice. /health reports both what was requested ("provider") and what
+    actually bound ("active_provider"); both panels show that in their
+    "Test server" line. onnxruntime-migraphx and onnxruntime-rocm are Linux-only
+    wheels, so those two branches are unreachable on Windows -- they are kept for
+    the Linux/WSL path.
 
 server/batched_ocr.py
     BatchedMangaPageOcr — a subclass of mokuro's MangaPageOcr that server/ocr_server.py
@@ -93,11 +149,38 @@ MangaOCR.user.js
     on any non-whitelisted host — no panel, no scanning. The whitelist comes from
     two places, merged: a hardcoded GUI_WHITELIST array near the top of the script
     (edit + reload) and the GUI list ("Add current site" / the textarea). The
-    shipped GUI_WHITELIST is empty. On a new site, use Tampermonkey's extension
+    shipped GUI_WHITELIST holds rawlazy.io. On a new site, use Tampermonkey's extension
     menu command "MangaOCR: open panel on this site" (or Ctrl+Shift+Y) to
     force-show the panel, then "Add current site". Turn whitelist mode OFF to
     run everywhere. Its Model selector chooses Manga OCR or Baberu OCR; cached
     results are kept separate for each model.
+    Images are skipped as site chrome (logos, spinners, sidebar thumbnails, ad
+    creatives) when they are small EITHER WAY: intrinsic size under 300px on an
+    axis, or a laid-out box under minHostWidth/minHostHeight (240). Both tests are
+    needed. rawlazy's loading spinner is a 512x512 GIF drawn at 30px, so intrinsic
+    size alone passes it; its footer logo is 300x51, so the drawn size alone would
+    pass that. The drawn-size test also has to close a hole in findHostElement:
+    that function lets an image too small to host an overlay borrow a big
+    ANCESTOR's box, which is exactly how a 30px spinner ended up looking like a
+    page worth reading.
+    EVERY AXIS IS JUDGED ALONE, and a zero means "not measured yet", not "small".
+    This is the difference between the two things a first scan sees: <img
+    width=30> whose GIF has not loaded measures 30x0 (chrome - the 30 is real),
+    while a page image with no width/height attribute measures 0x0 (unknown, and
+    the only case allowed on to the ancestor fallback). Testing width and height
+    together instead sent rawlazy's spinner, summary art and footer logo to the
+    server on every page load.
+    Without this the whole OCR queue goes to decorations before it reaches the
+    manga.
+    IMAGE LOAD EVENTS RESCAN. A reader that appends <img>s carrying no width or
+    height has no layout at all until they load: the pages measure 0x0 and their
+    container has no height, so the first scan finds nothing to OCR (verified in
+    headless Chrome against rawlazy's markup - 4 chrome images skipped, 4 page
+    images "no visible host container"). "load" does not bubble, and an image
+    finishing is not a DOM mutation, so the MutationObserver never sees it.
+    activate() therefore also listens for "load" in the CAPTURE phase. Without it
+    the page waits for an accidental rescan - which is what "it starts working
+    again if I scroll to another page" was describing.
 
 MangaFireOCR.user.js
     The mangafire.to-specific userscript. mangafire needs special handling
@@ -212,7 +295,14 @@ setup-rocm-windows.ps1  (AMD) / README-ROCM.txt / setup-rocm-wsl.sh
 4. The /ocr response contract is shared by BOTH userscripts. If you change the
    JSON shape in server/ocr_server.py, update both userscripts' overlay parsers.
 
-5. WINDOWS CONSOLE + JAPANESE: printing Japanese to the terminal can throw
+5. SERVER RESTARTS. An image that fails is marked "error" so a genuinely broken
+   image is not retried on every scroll and mutation. The two userscripts tell a
+   broken image apart from a missing server: a connection failure instead starts
+   a /health poll every 4s, and the moment the server answers, every failed image
+   is cleared and rescanned. Starting the .bat after the page is already open
+   therefore works without reloading the tab.
+
+6. WINDOWS CONSOLE + JAPANESE: printing Japanese to the terminal can throw
    UnicodeEncodeError (cp1252). That's a console artifact, NOT an OCR failure.
    The run-*.bat files set PYTHONIOENCODING=utf-8; set it yourself when testing
    from a bare shell, or write results to a UTF-8 file.
@@ -240,6 +330,23 @@ RX 7900 XTX + Core i7-10700K):
     GPU batched (ROCm)    ~1,807 ms/page   (~5.6x vs batched CPU)
 Plus a one-time ~31s warmup at server start while ROCm compiles kernels (cached
 to disk after). Your numbers will differ with hardware.
+
+WHERE THE TIME ACTUALLY GOES (same hardware; 3 light pages, 35 line crops, so
+the absolute numbers are lower than the busy page above -- the RATIOS are the
+point). Both models share one detector and differ only in the recognizer:
+    detector (shared)        ROCm GPU     ~104 ms/page
+    detector (shared)        CPU          ~855 ms/page   (see caveat below)
+    baberu recognizer        DirectML     ~525 ms/page   (~45 ms/crop)
+    baberu recognizer        ORT CPU    ~2,032 ms/page   (~174 ms/crop)
+    manga-ocr, whole page    ROCm GPU     ~468 ms/page   (~364 ms of it OCR)
+So the shared detector is NOT the dominant cost -- for Baberu the recognizer is
+~5x the detector on GPU. That is what makes the ROCm-free path worth having:
+moving only the recognizer to DirectML is a ~3.9x win on the stage that matters,
+even though the detector stays on the CPU there.
+Caveat on the CPU rows: they were measured in the ROCm env, whose torch does CPU
+math with OpenBLAS (~10-18x slower at these matmuls than the MKL CPU wheel), so
+the CPU DETECTOR number is pessimistic and a real .venv will beat it. The two
+Baberu rows are unaffected -- ONNX Runtime uses its own MLAS kernels, not torch.
 
 
 OCR-RESULT CACHE (panel "Cache:" dropdown)
@@ -274,6 +381,13 @@ rather than a coarse box-width estimate. Vertical text uses CSS writing-mode:
 vertical-rl so "\n" between lines becomes columns. The detector returns block
 geometry, not character-level outlines, so exact per-glyph placement is not
 available.
+
+Overlapping boxes: the detector sometimes returns a small block inside a bigger
+one (a tiny aside inside a wide bubble). The boxes are plain absolutely
+positioned divs, so the LAST one appended wins the hover. Items are therefore
+sorted biggest-area-first before they are appended, which puts the smallest box
+on top; otherwise the outer box swallows every hover and the inner text can
+never be read or sent to Yomitan.
 
 
 RESPONSIBLE USE

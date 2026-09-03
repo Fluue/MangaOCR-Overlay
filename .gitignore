@@ -29,6 +29,7 @@ Thumbs.db
 
 # Testing stuff
 .debug
+.agents
 
 # Ship the curated screenshots used by README.md
 !docs/**/*.png

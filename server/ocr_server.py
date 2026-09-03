@@ -1,20 +1,27 @@
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import platform
+import re
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+from urllib.parse import urlparse
 from importlib import metadata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import certifi
 import cv2
+import requests
 from flask import Flask, jsonify, request
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from batched_ocr import DEFAULT_OCR_BATCH_SIZE, BatchedMangaPageOcr
 from comic_text_detector.inference import TextDetector
@@ -27,6 +34,23 @@ import torch
 HOST = "127.0.0.1"
 # userscripts target port 8766
 PORT = int(os.environ.get("PORT", "8766"))
+
+# both models read a printed ellipsis as separate dots (usually full-width
+# periods), and each dot then costs a full em in the vertical overlay
+_DOT_WEIGHTS = {".": 1, "．": 1, "・": 1, "·": 1, "•": 1, "‧": 1, "‥": 2, "…": 3, "⋯": 3}
+_DOT_RUN = re.compile(f"[{re.escape(''.join(_DOT_WEIGHTS))}]{{2,}}")
+
+# a merged chapter strip is many pages tall, but the detector only ever sees a
+# 1024px square, so a tall image is recognised one page-sized band at a time
+TALL_IMAGE_ASPECT = 2.2
+BAND_ASPECT = 1.5
+# fraction of a band searched either side of a cut for a blank row
+BAND_SEAM_SEARCH = 0.2
+BAND_OVERLAP = 0.06
+# a row this flat is a page separator, so bands need no overlap there
+SEAM_ROW_INK = 4.0
+# strips are far past PIL's decompression-bomb limit; the bytes are local
+Image.MAX_IMAGE_PIXELS = None
 
 # set FORCE_CPU=1 to disable GPU OCR
 FORCE_CPU = os.environ.get("FORCE_CPU", "0") == "1"
@@ -60,8 +84,7 @@ logging.basicConfig(
     format="[%(asctime)s] %(levelname)s: %(message)s",
 )
 
-# Models load only when selected. This keeps the Baberu path independent from
-# manga-ocr's Hugging Face cache and lets its first-use installer start quickly.
+# models load only when selected
 _page_ocr: BatchedMangaPageOcr | None = None
 _text_detector: TextDetector | None = None
 _baberu_detector_force_cpu = False
@@ -125,6 +148,36 @@ def installed_runtime_package() -> str | None:
     return None
 
 
+# vendors whose Windows driver ships a DX12 device DirectML can run on
+_DX12_VENDORS = ("amd", "radeon", "nvidia", "geforce", "intel", "arc", "iris")
+
+
+@functools.lru_cache(maxsize=1)
+def dx12_gpu_adapter() -> str | None:
+    """Name a DirectML-capable adapter without asking torch (so no ROCm/CUDA needed)."""
+    if platform.system() != "Windows":
+        return None
+    try:
+        import winreg
+
+        display_class = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, display_class) as adapters:
+            for index in range(winreg.QueryInfoKey(adapters)[0]):
+                name = winreg.EnumKey(adapters, index)
+                if not name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(adapters, name) as adapter:
+                        description = str(winreg.QueryValueEx(adapter, "DriverDesc")[0])
+                except OSError:
+                    continue
+                if any(vendor in description.lower() for vendor in _DX12_VENDORS):
+                    return description
+    except Exception:
+        logging.debug("Could not read the display adapter list.", exc_info=True)
+    return None
+
+
 def desired_baberu_runtime() -> tuple[str, str]:
     """Pick the portable runtime package before the first Baberu download."""
     forced = {
@@ -144,9 +197,16 @@ def desired_baberu_runtime() -> tuple[str, str]:
         if torch.cuda.is_available() and getattr(torch.version, "hip", None):
             if platform.system() == "Windows":
                 return "onnxruntime-directml", "DmlExecutionProvider"
+            # onnxruntime-migraphx/-rocm are Linux-only wheels; unreachable on Windows
             return "onnxruntime-migraphx", "MIGraphXExecutionProvider"
     except Exception:
         logging.debug("Could not inspect the GPU while selecting Baberu Runtime.", exc_info=True)
+
+    # DirectML needs only a DX12 driver, so a CPU-torch env still gets the GPU
+    adapter = dx12_gpu_adapter()
+    if adapter:
+        logging.info("Torch sees no GPU, but %s can run Baberu through DirectML.", adapter)
+        return "onnxruntime-directml", "DmlExecutionProvider"
     return "onnxruntime==1.22.0", "CPUExecutionProvider"
 
 
@@ -164,6 +224,13 @@ def baberu_available() -> tuple[bool, str | None]:
     return True, None
 
 
+def baberu_provider_label() -> str:
+    """The provider actually bound, or the one the next install would pick."""
+    if _baberu_ocr is not None:
+        return str(_baberu_ocr.providers[0])
+    return str(_baberu_install.get("provider") or desired_baberu_runtime()[1])
+
+
 def baberu_install_status() -> dict[str, Any]:
     available, reason = baberu_available()
     return {
@@ -179,8 +246,7 @@ def install_baberu() -> None:
     package, provider = desired_baberu_runtime()
     _baberu_install = {"status": "installing", "error": None, "runtime": package}
     try:
-        # ORT packages are alternatives, not add-ons. Do this before importing
-        # onnxruntime in this process so the newly installed provider is loaded.
+        # the ORT packages are alternatives, not add-ons
         subprocess.run(
             [
                 sys.executable, "-m", "pip", "uninstall", "-y",
@@ -268,7 +334,15 @@ def get_baberu_ocr() -> Any:
         from baberu_ocr import BaberuOnnxOcr
 
         logging.info("Loading Baberu OCR from %s...", BABERU_MODEL_DIR)
-        _baberu_ocr = BaberuOnnxOcr(BABERU_MODEL_DIR, BABERU_VISION_MODEL, BABERU_PROVIDER)
+        try:
+            _baberu_ocr = BaberuOnnxOcr(BABERU_MODEL_DIR, BABERU_VISION_MODEL, BABERU_PROVIDER)
+        except Exception as exc:
+            if BABERU_PROVIDER == "cpu":
+                raise
+            # a DX12 adapter can still refuse the session (old driver, no device)
+            logging.warning("Baberu could not start on the %s runtime (%s); using CPU.", BABERU_PROVIDER, exc)
+            _baberu_ocr = BaberuOnnxOcr(BABERU_MODEL_DIR, BABERU_VISION_MODEL, "cpu")
+        logging.info("Baberu OCR ready (provider=%s).", _baberu_ocr.providers[0])
     return _baberu_ocr
 
 
@@ -291,9 +365,8 @@ def baberu_page_ocr(path: str) -> dict[str, Any]:
         if x2 <= x1 or y2 <= y1:
             continue
 
-        # Baberu returns a continuous string for a whole multi-column block.
-        # The detector already knows its true line regions, so recognize them
-        # separately and preserve those boundaries for the browser overlay.
+        # baberu returns one continuous string per block, so recognize the
+        # detector's line regions separately to keep their boundaries
         lines: list[str] = [""] * len(detected_lines)
         if len(detected_lines) > 1:
             for line_index in range(len(detected_lines)):
@@ -308,7 +381,6 @@ def baberu_page_ocr(path: str) -> dict[str, Any]:
                 if text:
                     lines[line_index] = text
         else:
-            # Preserve the previous whole-block path for single-line text.
             crop = image[y1:y2, x1:x2]
             if crop.size == 0:
                 continue
@@ -328,18 +400,236 @@ def baberu_page_ocr(path: str) -> dict[str, Any]:
     return {"img_width": width, "img_height": height, "blocks": blocks}
 
 
+def collapse_dot_runs(text: str) -> str:
+    """Rewrite a run of dots as the ellipses it was printed as ("．．．" -> "…")."""
+    def collapse(match: re.Match[str]) -> str:
+        dots = sum(_DOT_WEIGHTS[char] for char in match.group())
+        return "…" * max(1, round(dots / 3))
+
+    return _DOT_RUN.sub(collapse, text)
+
+
+def band_bounds(image: Any) -> list[tuple[int, int]]:
+    """Cut a tall strip into page-sized bands, preferring blank rows."""
+    height, width = image.shape[:2]
+    band = max(1, int(round(width * BAND_ASPECT)))
+    if height <= band * 1.35:
+        return [(0, height)]
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    row_ink = gray.std(axis=1)
+    search = max(1, int(band * BAND_SEAM_SEARCH))
+    overlap = max(1, int(band * BAND_OVERLAP))
+
+    bounds: list[tuple[int, int]] = []
+    start = 0
+    while True:
+        end = start + band
+        # a short tail belongs to the band before it
+        if height - end < band * 0.35:
+            bounds.append((start, height))
+            return bounds
+        low, high = max(start + 1, end - search), min(height - 1, end + search)
+        cut = low + int(row_ink[low:high].argmin()) if high > low else end
+        bounds.append((start, cut))
+        # only a real page separator can be trusted not to split a line
+        start = cut if row_ink[cut] <= SEAM_ROW_INK else max(start + 1, cut - overlap)
+
+
+def box_area(box: list[int]) -> int:
+    return max(1, (box[2] - box[0]) * (box[3] - box[1]))
+
+
+def box_overlap(first: list[int], second: list[int]) -> float:
+    """Intersection over the smaller box, so a truncated copy still scores high."""
+    left, top = max(first[0], second[0]), max(first[1], second[1])
+    right, bottom = min(first[2], second[2]), min(first[3], second[3])
+    if right <= left or bottom <= top:
+        return 0.0
+    return (right - left) * (bottom - top) / min(box_area(first), box_area(second))
+
+
+def offset_block(block: dict[str, Any], top: int) -> None:
+    x1, y1, x2, y2 = (int(value) for value in block["box"])
+    block["box"] = [x1, y1 + top, x2, y2 + top]
+    block["lines_coords"] = [
+        [[point[0], point[1] + top] for point in line]
+        for line in block.get("lines_coords", [])
+    ]
+
+
+def ocr_in_bands(image: Any, bounds: list[tuple[int, int]], runner: Any) -> dict[str, Any]:
+    """OCR each band on its own and lift its blocks back into strip coordinates."""
+    height, width = image.shape[:2]
+    blocks: list[dict[str, Any]] = []
+    previous = (0, 0)
+    for index, (top, bottom) in enumerate(bounds):
+        fd, band_path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            cv2.imwrite(band_path, image[top:bottom])
+            logging.info("Band %d/%d: rows %d-%d", index + 1, len(bounds), top, bottom)
+            band_blocks = runner(band_path).get("blocks", [])
+        finally:
+            try:
+                os.remove(band_path)
+            except OSError:
+                pass
+
+        band_start = len(blocks)
+        for block in band_blocks:
+            offset_block(block, top)
+            # only the seam shared with the band above can hold a block twice
+            twin = next(
+                (i for i in range(*previous) if box_overlap(block["box"], blocks[i]["box"]) > 0.35),
+                None,
+            )
+            if twin is None:
+                blocks.append(block)
+            elif box_area(block["box"]) > box_area(blocks[twin]["box"]):
+                blocks[twin] = block
+        previous = (band_start, len(blocks))
+
+    return {"img_width": width, "img_height": height, "blocks": blocks}
+
+
+# Some manga CDNs send only their leaf certificate and leave out the
+# intermediate. A browser repairs that silently by fetching the issuer named in
+# the certificate's Authority Information Access extension, which is why such an
+# image displays on the page but cannot be fetched by anything that does not
+# chase AIA - Tampermonkey's GM_xmlhttpRequest included.
+# id-ad-caIssuers (1.3.6.1.5.5.7.48.2), DER-encoded
+CA_ISSUERS_OID = bytes.fromhex("06082b06010505073002")
+# a DER certificate starts with a SEQUENCE tag; a PEM one starts with "-"
+DER_SEQUENCE_TAG = bytes([0x30])
+IMAGE_FETCH_TIMEOUT = 30
+MAX_IMAGE_BYTES = 64 * 1024 * 1024
+IMAGE_FETCH_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MangaOCR-Overlay"
+
+
+def ca_issuer_url(der: bytes) -> str | None:
+    """The URL of the certificate that signed this one, from its AIA extension."""
+    at = der.find(CA_ISSUERS_OID)
+    if at < 0:
+        return None
+    at += len(CA_ISSUERS_OID)
+    # accessLocation is [6] IMPLICIT IA5String: context tag, length, the URI
+    if at + 1 >= len(der) or der[at] != 0x86:
+        return None
+    end = at + 2 + der[at + 1]
+    try:
+        return der[at + 2:end].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+
+
+@functools.lru_cache(maxsize=8)
+def repaired_ca_bundle(host: str, port: int) -> str | None:
+    """certifi's roots plus the intermediate this host failed to send.
+
+    Only reached after normal verification has already failed. Hostname, expiry
+    and signature checks all still apply to the retry; what is given up is that
+    the intermediate arrives over plain HTTP (as it does for a browser), so it is
+    trusted on the strength of that fetch rather than of a chain to a root.
+    """
+    try:
+        with socket.create_connection((host, port), timeout=IMAGE_FETCH_TIMEOUT) as raw:
+            with ssl._create_unverified_context().wrap_socket(raw, server_hostname=host) as tls:
+                der = tls.getpeercert(binary_form=True)
+        url = ca_issuer_url(der)
+        if not url or not url.lower().startswith(("http://", "https://")):
+            return None
+        issuer = requests.get(url, timeout=IMAGE_FETCH_TIMEOUT).content
+        pem = ssl.DER_cert_to_PEM_cert(issuer) if issuer[:1] == DER_SEQUENCE_TAG else issuer.decode("ascii")
+        # certifi's bundle ends with a newline, so the two concatenate cleanly
+        roots = Path(certifi.where()).read_text(encoding="ascii")
+        fd, path = tempfile.mkstemp(suffix=".pem")
+        with os.fdopen(fd, "w", encoding="ascii") as bundle:
+            bundle.write(roots + pem)
+        logging.info("Rebuilt the certificate chain for %s from %s", host, url)
+        return path
+    except Exception as exc:
+        logging.warning("Could not rebuild the certificate chain for %s: %s", host, exc)
+        return None
+
+
+def fetch_image_url(url: str, referer: str = "") -> bytes:
+    """Download a page image the browser could not hand us directly."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("only http(s) image URLs can be fetched")
+
+    headers = {"User-Agent": IMAGE_FETCH_UA}
+    if referer:
+        headers["Referer"] = referer
+
+    def get(**kwargs: Any) -> Any:
+        return requests.get(url, headers=headers, timeout=IMAGE_FETCH_TIMEOUT, stream=True, **kwargs)
+
+    try:
+        response = get()
+    except requests.exceptions.SSLError:
+        bundle = repaired_ca_bundle(parsed.hostname or "", parsed.port or (443 if parsed.scheme == "https" else 80))
+        if not bundle:
+            raise
+        response = get(verify=bundle)
+
+    response.raise_for_status()
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_content(1 << 16):
+        total += len(chunk)
+        if total > MAX_IMAGE_BYTES:
+            raise ValueError(f"image is larger than the {MAX_IMAGE_BYTES // (1024 * 1024)} MB fetch limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def flatten_for_opencv(path: str, fmt: str | None) -> None:
+    """Rewrite an upload OpenCV cannot decode as a plain PNG it can.
+
+    Pillow reads formats cv2.imread rejects outright - animated GIF above all,
+    which is what a page full of loading spinners sends us - so keep the first
+    frame and drop everything else about the container.
+    """
+    logging.info("OpenCV could not decode this %s upload; re-encoding it.", fmt or "unknown")
+    with Image.open(path) as image:
+        frame = image.convert("RGB")
+    frame.save(path, format="PNG")
+
+
 def ocr_image_bytes(raw: bytes, model: str) -> dict[str, Any]:
+    if model == "manga-ocr":
+        runner = lambda path: get_page_ocr()(path)
+    elif model == "baberu-ocr":
+        runner = baberu_page_ocr
+    else:
+        raise ValueError(f"Unknown OCR model: {model}")
+
     # mokuro reads from a path
     fd, path = tempfile.mkstemp(suffix=".png")
     os.close(fd)
     try:
         with open(path, "wb") as f:
             f.write(raw)
-        if model == "manga-ocr":
-            return get_page_ocr()(path)
-        if model == "baberu-ocr":
-            return baberu_page_ocr(path)
-        raise ValueError(f"Unknown OCR model: {model}")
+        with Image.open(path) as probe:
+            fmt, (width, height) = probe.format, probe.size
+        if height <= width * TALL_IMAGE_ASPECT:
+            try:
+                return runner(path)
+            except InvalidImage:
+                flatten_for_opencv(path, fmt)
+                return runner(path)
+
+        image = imread(path)
+        if image is None:
+            flatten_for_opencv(path, fmt)
+            image = imread(path)
+        if image is None:
+            raise InvalidImage()
+        bounds = band_bounds(image)
+        logging.info("Tall image %dx%d: OCR in %d band(s)", width, height, len(bounds))
+        return ocr_in_bands(image, bounds, runner)
     finally:
         try:
             os.remove(path)
@@ -364,7 +654,8 @@ def health() -> Any:
                 "reason": baberu_reason,
                 "install": baberu_install_status(),
                 "runtime": installed_runtime_package(),
-                "provider": BABERU_PROVIDER,
+                "provider": BABERU_PROVIDER,          # what BABERU_PROVIDER asked for
+                "active_provider": baberu_provider_label(),  # what it actually runs on
             },
         },
     })
@@ -372,11 +663,20 @@ def health() -> Any:
 
 @app.post("/ocr")
 def ocr() -> Any:
-    if "image" not in request.files:
+    image_url = request.form.get("image_url", "").strip()
+    if "image" in request.files:
+        raw = request.files["image"].read()
+    elif image_url:
+        try:
+            raw = fetch_image_url(image_url, request.form.get("referer", ""))
+            logging.info("Fetched %d bytes from %s", len(raw), image_url)
+        except Exception as exc:
+            logging.warning("Could not fetch %s: %s", image_url, exc)
+            return jsonify({"ok": False, "error": f"Server could not fetch the image: {exc}"}), 502
+    else:
         logging.warning("OCR request rejected: missing image field")
-        return jsonify({"ok": False, "error": "Missing multipart file field: image"}), 400
+        return jsonify({"ok": False, "error": "Missing multipart file field: image (or form field image_url)"}), 400
 
-    raw = request.files["image"].read()
     model = request.form.get("model", "manga-ocr")
     if model not in {"manga-ocr", "baberu-ocr"}:
         return jsonify({"ok": False, "error": f"Unknown OCR model: {model}"}), 400
@@ -397,7 +697,7 @@ def ocr() -> Any:
             recognised_lines = [
                 (index, text)
                 for index, raw_text in enumerate(blk.get("lines", []))
-                if raw_text is not None and (text := str(raw_text).strip())
+                if raw_text is not None and (text := collapse_dot_runs(str(raw_text).strip()))
             ]
             raw_lines = [text for _index, text in recognised_lines]
             text = "\n".join(raw_lines)
@@ -411,9 +711,8 @@ def ocr() -> Any:
 
             line_height = None
             if vertical and len(raw_lines) > 1 and font_size > 0:
-                # In vertical writing, line-height controls the gap between
-                # columns. Match the detector's measured block width, while
-                # avoiding extreme values from imperfect detection boxes.
+                # in vertical writing, line-height is the column gap; match the
+                # detector's block width, clamped against bad detection boxes
                 line_height = max(1.0, min(1.4, block_width / (font_size * len(raw_lines))))
             line = OcrLine(
                 text=text,
@@ -432,8 +731,7 @@ def ocr() -> Any:
         logging.info("OCR complete: %d line(s)", len(lines))
         client_debug = request.form.get("debug_source", "") if request.form.get("debug_capture") == "mangafire" else ""
         if client_debug:
-            # Keep the Firefox/Tampermonkey boundary diagnostic in the normal
-            # server log. It is deliberately not written to disk.
+            # logged only; never written to disk
             logging.info("MangaFire client decode: %s", client_debug.replace("\n", " | "))
 
         return jsonify({
@@ -463,6 +761,9 @@ def ocr() -> Any:
     except OcrBackendUnavailable as exc:
         logging.warning("OCR backend unavailable: %s", exc)
         return jsonify({"ok": False, "error": str(exc)}), 503
+    except (InvalidImage, UnidentifiedImageError):
+        logging.warning("OCR request rejected: %d bytes that no decoder could read", len(raw))
+        return jsonify({"ok": False, "error": "Unreadable image - not a decodable picture"}), 415
     except Exception:
         logging.exception("OCR failed")
         return jsonify({"ok": False, "error": "Internal server error — check server logs"}), 500

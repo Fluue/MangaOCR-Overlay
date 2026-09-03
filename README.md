@@ -142,6 +142,31 @@ version URLs inside it.
 </details>
 
 <details>
+<summary><b>AMD without ROCm (Baberu OCR only)</b></summary>
+
+If the Adrenalin requirement above is a blocker, you can still put your AMD card
+to work: **Baberu OCR** runs through DirectML, which needs nothing but a DX12
+driver — no ROCm wheels, no driver floor.
+
+```bat
+setup-cpu.bat
+run-cpu.bat
+```
+
+Then pick **Model: Baberu OCR** in the panel. The server finds the card by
+reading the display adapter (not by asking PyTorch), installs
+`onnxruntime-directml`, and runs the recognizer on the GPU. "Test server" in the
+panel reports what it actually bound, e.g. `device cpu, Baberu GPU (DirectML)`.
+
+Measured on an RX 7900 XTX, per page: the Baberu recognizer takes **~525 ms on
+DirectML vs ~2,030 ms on the CPU runtime (~3.9×)**. The text *detector* is
+PyTorch, so in this env it stays on the CPU (~0.3–0.9 s/page) — this speeds up
+the recognizer only, and only for Baberu. The default Manga OCR model is pure
+PyTorch and still needs CUDA/ROCm for the GPU.
+
+</details>
+
+<details>
 <summary><b>CPU</b></summary>
 
 ```bat
@@ -195,6 +220,11 @@ contents, and press Ctrl+S.)*
 Choose **Model: Baberu OCR** beside the OCR button. The first selection
 opens a confirmation dialog; accepting it downloads the ~121 MB model. 
 It runs with no separate installer or server restart needed.
+
+The server also picks its runtime automatically — CUDA on NVIDIA, DirectML on any
+DX12 GPU (including AMD **without** ROCm), CPU otherwise — and falls back to CPU
+if that runtime will not start. Override with the `BABERU_PROVIDER` environment
+variable (`cpu` / `cuda` / `directml`).
 
 ---
 
