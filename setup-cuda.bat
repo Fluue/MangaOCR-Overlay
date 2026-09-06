@@ -7,9 +7,9 @@ REM PyTorch (from PyTorch's official CUDA wheel index) plus the app dependencies
 REM Then start the server any time with run-gpu.bat.
 REM
 REM WHY A SEPARATE INSTALLER: on Windows, `pip install torch` from PyPI is
-REM CPU-ONLY, so setup-cpu.bat would NOT use your NVIDIA card. This installs the
-REM CUDA-enabled wheels instead. The server code is identical -- it auto-detects
-REM the GPU via torch.cuda.is_available(); only the environment differs.
+REM CPU-ONLY, so the default .venv would NOT use your NVIDIA card for torch. This
+REM installs the CUDA-enabled wheels instead. The server code is identical -- it
+REM auto-detects the GPU via torch.cuda.is_available(); only the environment differs.
 REM
 REM Uses Python 3.12 from PATH when available; otherwise downloads a local copy
 REM into .python312. Requires an NVIDIA GPU and a recent NVIDIA driver.

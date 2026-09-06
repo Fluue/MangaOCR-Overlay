@@ -50,12 +50,12 @@
         panelMinY: null,
         panelCollapsed: false,
         cacheMode: "session",
-        ocrModel: "manga-ocr",
+        ocrModel: "baberu-ocr",
     };
 
     const CACHE_KEY = "mf_ocr_cache";
     // invalidates persistent OCR from older script/model versions
-    const CACHE_VERSION = "2.8.0";
+    const CACHE_VERSION = "2.9.0";
     const CACHE_MAX_ENTRIES = 600;
     const CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
@@ -305,7 +305,7 @@
     async function fetchBitmap(url) {
         try {
             const bitmap = await fetchPageBitmap(url);
-            // an all-black decode means a bad transport, not a black page
+            // an all-black decode points at the transport rather than the page
             const diagnostic = bitmapDiagnostics.get(bitmap);
             if (diagnostic && diagnostic.brightness != null && diagnostic.brightness <= 1) {
                 releaseBitmap(bitmap);
@@ -396,10 +396,18 @@
                 data: form,
                 timeout: 120000,
                 onload: (r) => {
-                    try { resolve(JSON.parse(r.responseText)); }
-                    catch { reject(new Error("server returned non-JSON: " + r.responseText.slice(0, 120))); }
+                    let parsed;
+                    try { parsed = JSON.parse(r.responseText); }
+                    catch { reject(new Error("server returned non-JSON: " + r.responseText.slice(0, 120))); return; }
+                    // 503 = server is up but the model is still downloading (first run)
+                    if (r.status === 503) {
+                        reject(Object.assign(new Error(parsed.error || "OCR model is not ready yet."),
+                                             { modelUnavailable: true }));
+                        return;
+                    }
+                    resolve(parsed);
                 },
-                onerror: () => reject(Object.assign(new Error("cannot reach OCR server — is server/ocr_server.py running?"), { serverDown: true })),
+                onerror: () => reject(Object.assign(new Error("cannot reach OCR server. Is server/ocr_server.py running?"), { serverDown: true })),
                 ontimeout: () => reject(new Error("OCR server timed out")),
             });
         });
@@ -564,6 +572,7 @@
             console.error("[MF OCR]", e);
             el.dataset.mfOcrState = "error";
             if (e.serverDown) watchForServer();
+            else if (e.modelUnavailable) watchForModel(modelForCacheKey(key));
             else setStatus("Error: " + e.message);
         } finally {
             releaseRequestSlot();
@@ -573,7 +582,7 @@
     // the server is often started after the reader; poll until it answers so
     // pages that failed while it was down are not stuck in the error state
     function watchForServer() {
-        setStatus("OCR server unreachable — retrying when it comes back.");
+        setStatus("OCR server unreachable. Retrying when it comes back.");
         if (STATE.serverWatchTimer) return;
 
         const tick = async () => {
@@ -588,10 +597,40 @@
         STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
     }
 
+    // THE DEFAULT MODEL DOWNLOADS ON FIRST SERVER START, so /ocr answers 503 for a
+    // minute or two on a fresh install. That is a wait rather than a failure: poll until
+    // model reports ready and then retry, instead of leaving every image terminal and
+    // making the user reload. Reuses the server-watch timer, so only one poll runs.
+    function watchForModel(model) {
+        setStatus("Server is still downloading the OCR model. Retrying when it is ready.");
+        if (STATE.serverWatchTimer) return;
+
+        const tick = async () => {
+            try {
+                const health = await serverJson(HEALTH_URL);
+                const entry = health.models?.[model];
+                if (entry?.available) {
+                    STATE.serverWatchTimer = null;
+                    retryFailedPages();
+                    return;
+                }
+                if (entry?.install?.status === "failed") {
+                    STATE.serverWatchTimer = null;
+                    setStatus("Error: " + (entry.install.error || "model download failed"));
+                    return;
+                }
+            } catch {
+                // server went away mid-download; keep polling, watchForServer covers the rest
+            }
+            STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
+        };
+        STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
+    }
+
     function retryFailedPages() {
         const failed = document.querySelectorAll('[data-mf-ocr-state="error"]');
         failed.forEach((el) => el.removeAttribute("data-mf-ocr-state"));
-        setStatus(failed.length ? `OCR server is back — retrying ${failed.length} page(s)…` : "OCR server is back.");
+        setStatus(failed.length ? `OCR server is back. Retrying ${failed.length} page(s)…` : "OCR server is back.");
         scan(false);
     }
 
@@ -599,7 +638,7 @@
         if (!STATE.settings.enabled && !force) return;
         if (!languageAllowed()) {
             const lang = (currentLanguage() || "?").toUpperCase();
-            setStatus(`Idle — chapter language is ${lang}, not JA. Turn off "Only Japanese" to override.`);
+            setStatus(`Idle. Chapter language is ${lang}. Turn off "Only Japanese" to override.`);
             return;
         }
         pruneOrphanOverlays();
@@ -731,7 +770,7 @@
         });
     }
 
-    // the panel should say where OCR actually runs, not which package is installed
+    // the panel should say where OCR actually runs, rather than which package is installed
     const PROVIDER_LABELS = {
         CUDAExecutionProvider: "GPU (CUDA)",
         DmlExecutionProvider: "GPU (DirectML)",
@@ -781,7 +820,7 @@
                 activateOcrModel(wanted, selector);
                 return;
             }
-            if (!confirm("Baberu OCR is not installed. Download its ~121 MB local model and the best runtime for this PC now?")) {
+            if (!confirm("Baberu OCR is not installed. Download its ~242 MB local model and the best runtime for this PC now?")) {
                 selector.value = previous;
                 return;
             }
@@ -887,7 +926,7 @@
 
     function idleStatusText() {
         if (!STATE.settings.enabled) return "Disabled.";
-        if (!languageAllowed()) return `Idle — language is ${(currentLanguage() || "?").toUpperCase()}, not JA.`;
+        if (!languageAllowed()) return `Idle. Language is ${(currentLanguage() || "?").toUpperCase()} and JA is required.`;
         return "Ready.";
     }
     function reflectLanguageStatus() {
@@ -910,7 +949,7 @@
             const modernPageCount = document.querySelectorAll("img.reader-img, img.reader-swiper__img").length;
             n.textContent = modernPageCount > 0
                 ? `Current reader detected: ${modernPageCount} page image(s).`
-                : "No page URLs captured yet — open/scroll the reader.";
+                : "No page URLs captured yet. Open or scroll the reader.";
             return;
         }
         n.textContent = STATE.captures
@@ -1010,9 +1049,9 @@
                     <div class="mf-grid" style="margin-top:7px"><label><span class="mf-field-label">Text orientation</span><select id="mf-ocr-orientation"><option value="vertical">Vertical text</option><option value="horizontal">Horizontal text</option></select></label><label><span class="mf-field-label">OCR result cache</span><select id="mf-ocr-cache"><option value="off">Disabled</option><option value="session">Session only</option><option value="persistent">Persistent</option></select></label></div>
                     <label class="mf-preload-row">Preload next <input id="mf-ocr-preload" type="number" min="0" max="20" step="1"> pages</label>
                 </section>
-                <section class="mf-section mf-ocr-run-row"><button id="mf-ocr-run">OCR visible page(s) now</button><label class="mf-ocr-model-select">Model:<select id="mf-ocr-model"><option value="manga-ocr">Manga OCR</option><option value="baberu-ocr">Baberu OCR</option></select></label></section>
+                <section class="mf-section mf-ocr-run-row"><button id="mf-ocr-run">OCR visible page(s) now</button><label class="mf-ocr-model-select">Model:<select id="mf-ocr-model"><option value="baberu-ocr">Baberu OCR</option><option value="manga-ocr">Manga OCR</option></select></label></section>
                 <section class="mf-section mf-actions"><div><h2 class="mf-section-title">Overlays</h2><button id="mf-ocr-toggle" class="secondary">Hide/show overlays</button><button id="mf-ocr-clear" class="secondary">Clear overlays</button></div><div><h2 class="mf-section-title">Support &amp; cache</h2><button id="mf-ocr-test" class="secondary">Test server</button><button id="mf-ocr-clear-cache" class="danger">Clear OCR cache</button></div></section>
-                <section class="mf-section"><h2 class="mf-section-title">Reader inspector</h2><div id="mf-ocr-inspect">No page URLs captured yet — open/scroll the reader.</div></section>
+                <section class="mf-section"><h2 class="mf-section-title">Reader inspector</h2><div id="mf-ocr-inspect">No page URLs captured yet. Open or scroll the reader.</div></section>
             </div>
             <div id="mf-ocr-status">Ready.</div>
         `;
@@ -1075,7 +1114,7 @@
                         setStatus(health.ok ? `Server OK: ${serverSummary(health)}.` : "Server responded but ok=false.");
                     } catch { setStatus("Non-JSON from server."); }
                 },
-                onerror: () => setStatus("Server unreachable — start server/ocr_server.py."),
+                onerror: () => setStatus("Server unreachable. Start server/ocr_server.py."),
                 ontimeout: () => setStatus("Server timed out."),
             });
         };

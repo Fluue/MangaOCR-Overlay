@@ -5,7 +5,7 @@ REM setup script first: setup-cuda.bat (NVIDIA) or setup-rocm-windows.ps1 (AMD).
 REM
 REM The server code is identical for both (device "cuda"); only the venv differs.
 REM Uses port 8766 (what both userscripts target); set PORT to run elsewhere.
-REM Don't run this and run-cpu.bat at once -- they both bind 8766.
+REM Don't run this and run.bat at once -- they both bind 8766.
 cd /d "%~dp0"
 set "PYTHONIOENCODING=utf-8"
 if "%OCR_BATCH_SIZE%"=="" set "OCR_BATCH_SIZE=48"

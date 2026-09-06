@@ -24,6 +24,7 @@ from flask import Flask, jsonify, request
 from PIL import Image, UnidentifiedImageError
 
 from batched_ocr import DEFAULT_OCR_BATCH_SIZE, BatchedMangaPageOcr
+from onnx_detector import build_onnx_detector
 from comic_text_detector.inference import TextDetector
 from mokuro.cache import cache
 from mokuro.manga_page_ocr import InvalidImage
@@ -57,8 +58,15 @@ FORCE_CPU = os.environ.get("FORCE_CPU", "0") == "1"
 OCR_BATCH_SIZE = DEFAULT_OCR_BATCH_SIZE
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BABERU_MODEL_DIR = Path(os.environ.get("BABERU_MODEL_DIR", PROJECT_ROOT / ".models/baberu-ocr"))
-BABERU_VISION_MODEL = os.environ.get("BABERU_VISION_MODEL", "vision_int4.onnx")
+# fp16 is the default encoder: on DirectML it is BOTH more accurate than int4
+# (0.0867 vs 0.0893 nCER upstream) and faster (5.7 vs 7.3 ms/crop measured here),
+# because int4 dequantisation costs more than the wider weights save. The 173 MB
+# download is irrelevant next to the detector's 80 MB. int4 remains for tiny disks.
+BABERU_VISION_MODEL = os.environ.get("BABERU_VISION_MODEL", "vision_fp16.onnx")
 BABERU_PROVIDER = os.environ.get("BABERU_PROVIDER", "auto").lower()
+# auto = ONNX/GPU when ONNX Runtime has a GPU provider, else torch; or force "onnx"/"torch"
+DETECTOR_BACKEND = os.environ.get("DETECTOR_BACKEND", "auto").lower()
+DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "baberu-ocr")
 
 
 class OcrBackendUnavailable(RuntimeError):
@@ -88,6 +96,7 @@ logging.basicConfig(
 _page_ocr: BatchedMangaPageOcr | None = None
 _text_detector: TextDetector | None = None
 _baberu_detector_force_cpu = False
+_detector_backend = "unloaded"
 _baberu_ocr: Any | None = None
 _baberu_install_lock = threading.Lock()
 _baberu_install: dict[str, Any] = {"status": "idle", "error": None, "runtime": None}
@@ -109,16 +118,41 @@ def get_page_ocr() -> BatchedMangaPageOcr:
 
 
 def get_text_detector() -> TextDetector:
-    global _text_detector
-    if _text_detector is None:
-        device = detector_device()
-        logging.info("Loading mokuro text detector for Baberu OCR (device=%s)...", device)
-        _text_detector = TextDetector(
-            model_path=cache.comic_text_detector,
-            input_size=1024,
-            device=device,
-            act="leaky",
-        )
+    """The shared text detector, preferring the ROCm-free ONNX path.
+
+    The ONNX export and the .pt are the same weights from the same upstream release,
+    and produce the same blocks (verified 110/110 at IoU>0.7), but the ONNX one runs
+    on any DX12 driver through DirectML instead of needing the ROCm stack. torch stays
+    the fallback for CPU-only machines, where a proper MKL build beats ORT's CPU
+    provider. DETECTOR_BACKEND=torch forces the old path.
+    """
+    global _text_detector, _detector_backend
+    if _text_detector is not None:
+        return _text_detector
+
+    wants_onnx = DETECTOR_BACKEND in ("auto", "onnx") and not FORCE_CPU and not _baberu_detector_force_cpu
+    if wants_onnx:
+        try:
+            detector, provider = build_onnx_detector(input_size=1024)
+            if detector is not None:
+                logging.info("Loaded the ONNX text detector on %s (no ROCm required).", provider)
+                _text_detector, _detector_backend = detector, f"onnx:{provider}"
+                return _text_detector
+            logging.info("ONNX Runtime offers no GPU provider; using the torch detector.")
+        except Exception:
+            logging.exception("Could not load the ONNX text detector; using the torch detector.")
+        if DETECTOR_BACKEND == "onnx":
+            raise RuntimeError("DETECTOR_BACKEND=onnx was requested but the ONNX detector is unavailable.")
+
+    device = detector_device()
+    logging.info("Loading the torch text detector (device=%s)...", device)
+    _text_detector = TextDetector(
+        model_path=cache.comic_text_detector,
+        input_size=1024,
+        device=device,
+        act="leaky",
+    )
+    _detector_backend = f"torch:{device}"
     return _text_detector
 
 
@@ -146,6 +180,25 @@ def installed_runtime_package() -> str | None:
         except metadata.PackageNotFoundError:
             continue
     return None
+
+
+def runtime_already_installed(spec: str) -> bool:
+    """Is the wanted ONNX Runtime already in place, so the install can be skipped?
+
+    desired_baberu_runtime() returns pip specs, some pinned ("onnxruntime==1.22.0"),
+    while installed_runtime_package() reports bare distribution names. Comparing the
+    two directly never matches a pinned spec, which is how this started re-running pip
+    on every start. A pin still has to be honoured, so check the version when there is one.
+    """
+    name, _, wanted_version = spec.partition("==")
+    if installed_runtime_package() != name:
+        return False
+    if not wanted_version:
+        return True
+    try:
+        return metadata.version(name) == wanted_version
+    except metadata.PackageNotFoundError:
+        return False
 
 
 # vendors whose Windows driver ships a DX12 device DirectML can run on
@@ -246,54 +299,15 @@ def install_baberu() -> None:
     package, provider = desired_baberu_runtime()
     _baberu_install = {"status": "installing", "error": None, "runtime": package}
     try:
-        # the ORT packages are alternatives, not add-ons
-        subprocess.run(
-            [
-                sys.executable, "-m", "pip", "uninstall", "-y",
-                "onnxruntime", "onnxruntime-gpu", "onnxruntime-directml",
-                "onnxruntime-migraphx", "onnxruntime-rocm",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        def install_runtime(candidate: str) -> None:
-            result = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--upgrade", candidate],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode:
-                raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "pip install failed")
-
-        try:
-            install_runtime(package)
-        except RuntimeError:
-            if package == "onnxruntime==1.22.0":
-                raise
-            logging.warning("Could not install %s; falling back to CPU ONNX Runtime.", package)
-            package, provider = "onnxruntime==1.22.0", "CPUExecutionProvider"
-            subprocess.run(
-                [sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime-gpu", "onnxruntime-directml", "onnxruntime-migraphx", "onnxruntime-rocm"],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            install_runtime(package)
-
-        from huggingface_hub import snapshot_download
-
-        snapshot_download(
-            repo_id="genshiai-daichi/baberu-ocr",
-            local_dir=str(BABERU_MODEL_DIR),
-            allow_patterns=[
-                f"onnx/{BABERU_VISION_MODEL}",
-                "onnx/decoder_prefill_int8.onnx",
-                "onnx/decoder_step_int8.onnx",
-                "tokenizer/vocab.json",
-            ],
-        )
+        # This now runs automatically at first start, whether or not a user asks for
+        # Baberu, so it must not churn a runtime that is already correct: run.bat
+        # installs onnxruntime-directml up front, and re-doing that would mean an
+        # uninstall/reinstall cycle inside the running server on every fresh install.
+        if runtime_already_installed(package):
+            logging.info("%s is already installed; only fetching the model.", package)
+        else:
+            package, provider = install_baberu_runtime(package, provider)
+        download_baberu_model()
         import onnxruntime as ort
 
         available_providers = ort.get_available_providers()
@@ -308,6 +322,66 @@ def install_baberu() -> None:
     except Exception as exc:
         logging.exception("Baberu OCR installation failed")
         _baberu_install = {"status": "failed", "error": str(exc), "runtime": package, "provider": provider}
+
+
+def download_baberu_model() -> None:
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(
+        repo_id="genshiai-daichi/baberu-ocr",
+        local_dir=str(BABERU_MODEL_DIR),
+        allow_patterns=[
+            f"onnx/{BABERU_VISION_MODEL}",
+            "onnx/decoder_prefill_int8.onnx",
+            "onnx/decoder_step_int8.onnx",
+            "tokenizer/vocab.json",
+        ],
+    )
+
+
+def install_baberu_runtime(package: str, provider: str) -> tuple[str, str]:
+    """Install the ONNX Runtime build Baberu needs, returning what was actually installed.
+
+    The fallback can DOWNGRADE the choice to CPU, so the caller has to hear about it --
+    otherwise /health would advertise a GPU provider that was never installed.
+    """
+    # the ORT packages are mutually exclusive alternatives
+    subprocess.run(
+        [
+            sys.executable, "-m", "pip", "uninstall", "-y",
+            "onnxruntime", "onnxruntime-gpu", "onnxruntime-directml",
+            "onnxruntime-migraphx", "onnxruntime-rocm",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    def install_runtime(candidate: str) -> None:
+        result = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", candidate],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "pip install failed")
+
+    try:
+        install_runtime(package)
+    except RuntimeError:
+        if package == "onnxruntime==1.22.0":
+            raise
+        logging.warning("Could not install %s; falling back to CPU ONNX Runtime.", package)
+        package, provider = "onnxruntime==1.22.0", "CPUExecutionProvider"
+        subprocess.run(
+            [sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime-gpu", "onnxruntime-directml", "onnxruntime-migraphx", "onnxruntime-rocm"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        install_runtime(package)
+    return package, provider
 
 
 @app.post("/models/baberu/install")
@@ -646,6 +720,7 @@ def health() -> Any:
         "host": HOST,
         "port": PORT,
         "device": detector_device(),          # "cpu" / "cuda..." (also AMD via ROCm)
+        "detector": _detector_backend,        # "onnx:DmlExecutionProvider" / "torch:cpu" / ...
         "ocr_batch_size": OCR_BATCH_SIZE,
         "models": {
             "manga-ocr": {"available": True},
@@ -677,7 +752,10 @@ def ocr() -> Any:
         logging.warning("OCR request rejected: missing image field")
         return jsonify({"ok": False, "error": "Missing multipart file field: image (or form field image_url)"}), 400
 
-    model = request.form.get("model", "manga-ocr")
+    # Baberu is the default: better than manga-ocr on every Manga109-v2026 metric,
+    # and with the fp16 encoder + CPU step loop it is faster too. A client that
+    # wants the old recognizer has to ask for it by name.
+    model = request.form.get("model", DEFAULT_MODEL)
     if model not in {"manga-ocr", "baberu-ocr"}:
         return jsonify({"ok": False, "error": f"Unknown OCR model: {model}"}), 400
     if model == "baberu-ocr":
@@ -766,8 +844,14 @@ def ocr() -> Any:
         return jsonify({"ok": False, "error": "Unreadable image - not a decodable picture"}), 415
     except Exception:
         logging.exception("OCR failed")
-        return jsonify({"ok": False, "error": "Internal server error — check server logs"}), 500
+        return jsonify({"ok": False, "error": "Internal server error. Check server logs."}), 500
 
 
 if __name__ == "__main__":
+    # Baberu is the DEFAULT recognizer, so its weights come down at first start the way
+    # manga-ocr's always have. It used to be opt-in behind a panel confirmation, which
+    # would otherwise sit in front of every fresh install before any OCR could happen.
+    if not baberu_available()[0] and _baberu_install["status"] == "idle":
+        _baberu_install = {"status": "installing", "error": None, "runtime": None}
+        threading.Thread(target=install_baberu, name="baberu-install", daemon=True).start()
     app.run(host=HOST, port=PORT, debug=False, threaded=False)

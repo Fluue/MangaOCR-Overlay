@@ -59,12 +59,12 @@
         panelCollapsed: false,
         cacheMode: "session",
         preloadCount: 0,
-        ocrModel: "manga-ocr",
+        ocrModel: "baberu-ocr",
     };
 
     const CACHE_KEY = "jp_ocr_yomitan_cache";
     // invalidates persistent OCR from older script/model versions
-    const CACHE_VERSION = "2.8.0";
+    const CACHE_VERSION = "2.9.0";
     const CACHE_MAX_ENTRIES = 600;
     const CACHE_MAX_BYTES = 12 * 1024 * 1024;
 
@@ -450,7 +450,7 @@
         });
     }
 
-    // the panel should say where OCR actually runs, not which package is installed
+    // the panel should say where OCR actually runs, rather than which package is installed
     const PROVIDER_LABELS = {
         CUDAExecutionProvider: "GPU (CUDA)",
         DmlExecutionProvider: "GPU (DirectML)",
@@ -500,7 +500,7 @@
                 activateOcrModel(wanted, selector);
                 return;
             }
-            if (!confirm("Baberu OCR is not installed. Download its ~121 MB local model and the best runtime for this PC now?")) {
+            if (!confirm("Baberu OCR is not installed. Download its ~242 MB local model and the best runtime for this PC now?")) {
                 selector.value = previous;
                 return;
             }
@@ -729,7 +729,7 @@
                     </div>
                 </section>
 
-                <section class="jp-ocr-section jp-ocr-run-row"><button id="jp-ocr-run-now">OCR visible images now</button><label class="jp-ocr-model-select">Model:<select id="jp-ocr-model"><option value="manga-ocr">Manga OCR</option><option value="baberu-ocr">Baberu OCR</option></select></label></section>
+                <section class="jp-ocr-section jp-ocr-run-row"><button id="jp-ocr-run-now">OCR visible images now</button><label class="jp-ocr-model-select">Model:<select id="jp-ocr-model"><option value="baberu-ocr">Baberu OCR</option><option value="manga-ocr">Manga OCR</option></select></label></section>
 
                 <section class="jp-ocr-section jp-ocr-action-grid">
                     <div><h2 class="jp-ocr-section-title">Overlays</h2><button id="jp-ocr-toggle-overlays" class="secondary">Hide/show overlays</button><button id="jp-ocr-clear" class="secondary">Clear page OCR</button></div>
@@ -876,7 +876,7 @@
                         setStatus(`Server returned non-JSON: ${response.responseText.slice(0, 80)}`);
                     }
                 },
-                onerror:  () => setStatus("Server unreachable — is server/ocr_server.py running?"),
+                onerror:  () => setStatus("Server unreachable. Is server/ocr_server.py running?"),
                 ontimeout: () => setStatus("Server connection timed out after 5s."),
             });
         });
@@ -1067,7 +1067,7 @@
             // small image borrow a big ancestor's size, which is how a loading
             // spinner ends up looking like a page worth reading.
             // Each axis is judged on its own, because a zero means "not measured
-            // yet", not "small": before its source loads, <img width=30> measures
+            // yet" rather than a real size: before its source loads, <img width=30> measures
             // 30x0 and a page image with no width attribute measures 0x0. Only
             // the second of those may go on to borrow an ancestor.
             const box = img.getBoundingClientRect();
@@ -1179,7 +1179,7 @@
                 setStatus(`Sending ${Math.round(blob.size / 1024)} KB to OCR server…`);
                 result = await sendImageToOcrServer(blob, model, timeout);
             } else {
-                setStatus("Image unreadable from here — server is fetching it…");
+                setStatus("Image unreadable from here. Server is fetching it…");
                 result = await sendUrlToOcrServer(src, model, timeout);
             }
             console.log(`[JP OCR] response: ok=${result.ok} items=${result.items?.length ?? "n/a"}`);
@@ -1201,6 +1201,7 @@
             console.error("[JP OCR] failed:", error);
             img.setAttribute("data-jp-ocr-state", "error");
             if (error.serverDown) watchForServer();
+            else if (error.modelUnavailable) watchForModel(modelForCacheKey(cacheKey));
             else setStatus(`Error: ${error.message}`);
         } finally {
             releaseRequestSlot();
@@ -1210,7 +1211,7 @@
     // the server may be started after the page loaded; poll until it answers so
     // images that failed while it was down are not stuck in the error state
     function watchForServer() {
-        setStatus("OCR server unreachable — retrying when it comes back.", true);
+        setStatus("OCR server unreachable. Retrying when it comes back.", true);
         if (STATE.serverWatchTimer) return;
 
         const tick = async () => {
@@ -1225,10 +1226,40 @@
         STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
     }
 
+    // THE DEFAULT MODEL DOWNLOADS ON FIRST SERVER START, so /ocr answers 503 for a
+    // minute or two on a fresh install. That is a wait rather than a failure: poll until
+    // model reports ready and then retry, instead of leaving every image terminal and
+    // making the user reload. Reuses the server-watch timer, so only one poll runs.
+    function watchForModel(model) {
+        setStatus("Server is still downloading the OCR model. Retrying when it is ready.", true);
+        if (STATE.serverWatchTimer) return;
+
+        const tick = async () => {
+            try {
+                const health = await serverJson(HEALTH_URL);
+                const entry = health.models?.[model];
+                if (entry?.available) {
+                    STATE.serverWatchTimer = null;
+                    retryFailedImages();
+                    return;
+                }
+                if (entry?.install?.status === "failed") {
+                    STATE.serverWatchTimer = null;
+                    setStatus(`Error: ${entry.install.error || "model download failed"}`);
+                    return;
+                }
+            } catch {
+                // server went away mid-download; keep polling, watchForServer covers the rest
+            }
+            STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
+        };
+        STATE.serverWatchTimer = setTimeout(tick, SERVER_RETRY_MS);
+    }
+
     function retryFailedImages() {
         const failed = document.querySelectorAll('img[data-jp-ocr-state="error"]');
         failed.forEach((img) => img.removeAttribute("data-jp-ocr-state"));
-        setStatus(failed.length ? `OCR server is back — retrying ${failed.length} image(s)…` : "OCR server is back.");
+        setStatus(failed.length ? `OCR server is back. Retrying ${failed.length} image(s)…` : "OCR server is back.");
         scanVisibleImages(false);
     }
 
@@ -1291,11 +1322,20 @@
                 data: form,
                 timeout,
                 onload: (response) => {
+                    let parsed;
                     try {
-                        resolve(JSON.parse(response.responseText));
+                        parsed = JSON.parse(response.responseText);
                     } catch {
                         reject(new Error(`Server returned non-JSON: ${response.responseText.slice(0, 100)}`));
+                        return;
                     }
+                    // 503 = server is up but the model is still downloading (first run)
+                    if (response.status === 503) {
+                        reject(Object.assign(new Error(parsed.error || "OCR model is not ready yet."),
+                                             { modelUnavailable: true }));
+                        return;
+                    }
+                    resolve(parsed);
                 },
                 onerror:  () => reject(Object.assign(new Error("Network error reaching OCR server"), { serverDown: true })),
                 ontimeout: () => reject(new Error(`OCR server request timed out after ${Math.round(timeout / 1000)}s`)),
@@ -1529,7 +1569,7 @@
         if (isCurrentSiteAllowed()) {
             activate();
         } else {
-            console.log(`[JP OCR] dormant on ${currentHost()} — not whitelisted. Press Ctrl+Shift+Y to show the panel.`);
+            console.log(`[JP OCR] dormant on ${currentHost()}, not whitelisted. Press Ctrl+Shift+Y to show the panel.`);
         }
     }
 

@@ -1,4 +1,4 @@
-# Python environments (recreated by setup-cpu.bat / setup-rocm-windows.ps1)
+# Python environments (recreated by run.bat / setup-rocm-windows.ps1)
 .venv/
 .venv-cuda/
 .venv-rocm/
@@ -30,6 +30,7 @@ Thumbs.db
 # Testing stuff
 .debug
 .agents
+todo.md
 
 # Ship the curated screenshots used by README.md
 !docs/**/*.png
