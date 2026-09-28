@@ -1,4 +1,4 @@
-# Python environments (recreated by run.bat / setup-rocm-windows.ps1)
+# Python environments (recreated by run.bat)
 .venv/
 .venv-cuda/
 .venv-rocm/

@@ -61,6 +61,6 @@ echo Setup done.
 echo.
 
 :run
-echo Starting the OCR server. Leave this window open while you read.
+echo Starting the OCR server
 ".venv\Scripts\python.exe" server\ocr_server.py
 pause

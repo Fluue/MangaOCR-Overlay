@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MangaFire OCR
 // @namespace    local.mangafire-ocr
-// @version      2.1.17
+// @version      2.2.0
 // @description  Descrambles mangafire.to page images and OCRs them through the local Python server so Yomitan can read the Japanese text. Works around the site's blocked devtools and scrambled images. Draggable/minimizable panel + optional OCR-result cache.
 // @match        *://mangafire.to/*
 // @match        *://*.mangafire.to/*
@@ -816,6 +816,11 @@
         selector.disabled = true;
         try {
             const health = await serverJson(HEALTH_URL);
+            if (wanted === "baberu-ft") {
+                if (health.models?.[wanted]?.available) activateOcrModel(wanted, selector);
+                else { selector.value = previous; setStatus("This server has no fine-tuned Baberu."); }
+                return;
+            }
             if (health.models?.["baberu-ocr"]?.available) {
                 activateOcrModel(wanted, selector);
                 return;
@@ -834,6 +839,19 @@
             setStatus(`Baberu unavailable: ${error.message}`);
         } finally {
             selector.disabled = false;
+        }
+    }
+
+    // a fine-tune placed by hand in the server's .models/baberu-ft is offered only when the server has one
+    async function offerLocalModels(selector) {
+        let health;
+        try { health = await serverJson(HEALTH_URL); } catch { return; }
+        const ft = health.models?.["baberu-ft"];
+        if (ft?.available) {
+            if (!selector.querySelector('option[value="baberu-ft"]')) selector.add(new Option(ft.label || "Baberu OCR (fine-tune)", "baberu-ft"));
+            selector.value = STATE.settings.ocrModel;
+        } else if (STATE.settings.ocrModel === "baberu-ft") {
+            activateOcrModel("baberu-ocr", selector);
         }
     }
 
@@ -1091,6 +1109,7 @@
         orient.onchange = () => { STATE.settings.orientation = orient.value; saveSettings(); resetProcessed(); scheduleScan(); };
         cache.onchange = () => { STATE.settings.cacheMode = cache.value; saveSettings(); setStatus(`Cache: ${cache.value}.`); };
         ocrModel.onchange = () => { void chooseOcrModel(ocrModel); };
+        void offerLocalModels(ocrModel);
         preload.onchange = () => {
             const n = Math.max(0, Math.min(20, parseInt(preload.value, 10) || 0));
             STATE.settings.preloadCount = n; preload.value = n; saveSettings();

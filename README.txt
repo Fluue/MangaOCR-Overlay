@@ -28,10 +28,7 @@ SETUP (short, see README.md for details)
 Default: double-click run.bat. On the first launch it creates .venv with Python 3.12
       and installs requirements.txt plus onnxruntime-directml; then, and on every
       later launch, it starts the server. That is the whole install.
-torch GPU envs, which now matter only for the Manga OCR alternate:
-      NVIDIA: run setup-cuda.bat once, then run-gpu.bat.
-      AMD:    run setup-rocm-windows.ps1 once, then run-gpu.bat (see README-ROCM.txt).
-      AMD on Linux/WSL2: setup-rocm-wsl.sh (Ubuntu only, untested; see README-ROCM.txt).
+CPU only: double-click run-cpu.bat. Same setup and server, with the GPU left alone.
 The OCR model weights (comic-text-detector ~ a few hundred MB + the manga-ocr
 model) download automatically the FIRST time the server starts. Wait for the log
 line "BatchedMangaPageOcr ready".
@@ -39,8 +36,8 @@ line "BatchedMangaPageOcr ready".
 You may move the release folder, but Python virtual environments record the
 absolute path of the interpreter they were built from. run.bat runs .venv's
 python before using it and rebuilds the env if it no longer starts here, so a
-move costs one slower launch; for a torch GPU env, rerun its installer once. The
-model-weight cache is separate and is not deleted.
+move costs one slower launch. The model-weight cache is separate and is not
+deleted.
 
 Then install ONE userscript in Tampermonkey:
   - MangaOCR.user.js       for general sites that serve plain <img> pages
@@ -106,7 +103,7 @@ server/ocr_server.py
     not a dependency), download the intermediate, and append it to certifi's
     roots. Hostname, expiry and signature checks all still apply to the retry.
     What is conceded is that the intermediate arrives over plain HTTP, exactly as
-    it does for a browser, and is trusted on that basis; see todo.md.
+    it does for a browser, and is trusted on that basis.
     Downloads are capped at 64 MB and http(s) only. The endpoint will fetch any
     URL it is given, which is fine for a server bound to 127.0.0.1 but is the
     reason it should stay bound there.
@@ -136,7 +133,7 @@ server/ocr_server.py
     source-image pixels.
 
 server/baberu_ocr.py
-    Local ONNX recognizer for the optional Baberu model. The first-use installer
+    Local ONNX recognizer for the Baberu model (the default). The first-use installer
     downloads it to .models/baberu-ocr and picks a runtime: CUDA on NVIDIA,
     DirectML on Windows, CPU otherwise.
     ROCm IS NEVER USED BY BABERU ON WINDOWS. DirectML is a separate DX12 stack,
@@ -149,28 +146,41 @@ server/baberu_ocr.py
     straight out of the registry and still picks DirectML. So Baberu runs on the
     GPU in the plain CPU env (.venv) too. If the session then fails to bind (no
     DX12 device, ancient driver) the server logs it and falls back to CPU.
-    THE DECODE STEP RUNS ON THE CPU EVEN WHEN THE REST IS ON THE GPU. decoder_step
-    takes 12 KV tensors in and hands 12 back for every token, so on an accelerator
-    each token pays about 3 MB of round trip for a few microseconds of arithmetic.
-    The cost is data transfer, and the arithmetic is negligible. Measured over 309
-    line crops: 6.61 ms/token on DirectML against 4.25 ms/token on the CPU provider.
-    Keeping vision and prefill on the GPU and moving only the step loop to the CPU
-    took a page from 556 ms to 353 ms. BABERU_STEP_PROVIDER=gpu disables this.
-    This is separate from the batching in todo.md. All three graphs are exported
-    with a hard batch of 1 (only past_len is a dynamic axis), so real batching
-    still needs a re-export, while this needed none.
+    BABERU READS A WHOLE PAGE PER GPU CALL. The published graphs are batch-1, and
+    one crop (one token) at a time an accelerator loses to its own dispatch
+    overhead, which is why the decode step used to run on the CPU. At first load
+    server/baberu_batching.py rewrites them once into batch-capable copies in
+    .models/baberu-ocr/onnx/batched/ (same weights and ops; ~400 MB, a few
+    seconds; needs the onnx package). The rewrite:
+      - frees the batch=1 baked into Reshape targets and the vision CLS token;
+      - swaps each int8 MatMul's per-tensor activation quantisation for float
+        activations against the same int8 weights, dequantised once. Quantised
+        per tensor, a line's result would depend on which lines share its batch;
+        now a line reads the same at batch 1, 16 or 64 (checked, 309/309);
+      - makes prefill return only the last position's logits.
+    The step session on DirectML is pinned to one batch (BABERU_BATCH, 64) and a
+    page's lines are padded up to it: with the batch left free, a session that has
+    run one batch size is several times slower at the next (36 ms a step at 16
+    lines), while pinned it runs 16 or 64 lines in 6-8 ms. Padding is nearly free.
+    Measured on an RX 7900 XTX over 40 .debug pages (720 lines):
+        one line at a time, step on CPU    830 ms/page, 8.6 cores busy
+        batched, all on DirectML           587 ms/page, 4.0 cores busy
+    Baberu itself: 32 -> 19 ms/line for a 17-line page, 11 ms/line at 64, and
+    one CPU core instead of eight. Accuracy is unchanged: on 3000 dataset lines
+    whose label NDLOCR-Lite confirms independently, batched 2696 exact / 362
+    char errors against 2695 / 374 for the shipped int8 path; Hakumei ground truth
+    292/26 against 293/25. It is not bit-identical to the int8 path (694 of those
+    720 page lines identical; most differences are hallucinated noise that
+    both variants misread). Without the onnx package, or with BABERU_BATCHED=0,
+    the server reads one line at a time as before, with the decode step on the
+    CPU (BABERU_STEP_PROVIDER=gpu moves it to the accelerator).
     THE DEFAULT VISION ENCODER IS fp16. On DirectML it is both more accurate
     (0.0867 vs 0.0893 nCER upstream) and faster (5.70 vs 7.29 ms/crop measured
     here), because int4 dequantisation costs more than the narrower weights save.
     BABERU_VISION_MODEL=vision_int4.onnx restores the smaller download.
-    OUTPUT IS NOT BIT-IDENTICAL ACROSS PROVIDERS. Quantised kernels disagree
-    slightly between DirectML and the CPU provider. Over the same 309 crops,
-    all-DirectML and all-CPU produced identical text on 293 (94.8%), and moving
-    just the step loop changes 9 (97.1% identical). Seven of those nine are on one
-    afterword page of small dense body text that both configs hallucinate on.
-    Across 26 normal manga pages the split changes 2 crops, one a comma and one an
-    ellipsis length. The speedup is worth it, with the caveat that the batching in
-    batched_ocr.py preserved output exactly and this does not.
+    OUTPUT IS NOT BIT-IDENTICAL ACROSS PROVIDERS. Kernels disagree slightly
+    between DirectML and the CPU provider. On the one-line-at-a-time path, over
+    309 crops, all-DirectML and all-CPU produced identical text on 293 (94.8%).
     Set BABERU_PROVIDER to cpu/cuda/directml/migraphx/rocm to override the
     auto-choice. /health reports both what was requested ("provider") and what
     actually bound ("active_provider"); both panels show that in their
@@ -187,7 +197,7 @@ server/onnx_detector.py
     makes that branch CPU-only. TextDetBaseORT swaps cv2.dnn for onnxruntime so the
     identical graph runs on DirectML (any DX12 driver), CUDA or ROCm.
     Measured on 12 pages against the torch detector's own blocks:
-        torch CPU (ROCm env / OpenBLAS)   ~31,800 ms/page
+        torch CPU (.venv, 3 pages)         ~1,200 ms/page   see CPU MODE
         ORT   CPU                         ~22,300 ms/page
         ORT   DirectML                        129 ms/page   110/110 blocks, IoU>0.7
     The torch detector on ROCm is ~104 ms/page, so DirectML costs ~25 ms/page and
@@ -204,9 +214,9 @@ server/batched_ocr.py
     sequential decodes (dozens of tiny calls per page) which starve any backend;
     batching is ~2x faster on the OCR step (~1.35x end-to-end on CPU; detector
     time is unchanged) and produces byte-identical output. Device is auto-picked
-    (cpu / CUDA / AMD-ROCm, see GPU NOTES). OCR_BATCH_SIZE env overrides the
-    batch (default 16; raise it on a real GPU). Crops are width-bucketed before
-    batching to reduce time short lines spend grouped with long ones.
+    by torch. .venv has the CPU build of torch, so Manga OCR runs on the CPU.
+    OCR_BATCH_SIZE env overrides the batch (default 16). Crops are width-bucketed
+    before batching to reduce time short lines spend grouped with long ones.
 
 MangaOCR.user.js
     The general-purpose userscript (@match *://*/*). Scans document.images on any
@@ -289,8 +299,7 @@ server/descramble.py
     clearest reference implementation of the algorithm (see REFERENCE / NOTICE).
 
 requirements.txt
-    Shared app dependencies. GPU setup scripts install their matching PyTorch
-    build first, then install this file.
+    App dependencies. run.bat installs them into .venv.
 
 run.bat
     The only file a user runs: setup and launch in one. It creates .venv
@@ -302,22 +311,13 @@ run.bat
     Nothing in the default pipeline needs a torch GPU build, so this one env
     covers AMD, Intel, and NVIDIA through DirectML.
 
-run-gpu.bat
-    The single GPU launcher for BOTH vendors. It auto-detects whichever GPU env
-    you built, either .venv-cuda (NVIDIA) or .venv-rocm (AMD), and starts it on
-    it with OCR_BATCH_SIZE=48. Run the matching setup script first (below).
+run-cpu.bat
+    Sets BABERU_PROVIDER=cpu and FORCE_CPU=1, then calls run.bat. Use it when the
+    GPU is busy (a game, a training run) or its driver gives trouble. See CPU MODE.
 
-setup-cuda.bat  (NVIDIA)
-    Creates .venv-cuda with a CUDA build of PyTorch (from PyTorch's official CUDA
-    wheel index) plus the app deps. Needed because on Windows the PyPI torch wheel
-    is CPU-only, so .venv would not use an NVIDIA card for torch. The server code is
-    identical (device "cuda"), and only the env differs. Edit the CUDA_INDEX line in
-    setup-cuda.bat if PyTorch doesn't see the card. Launch with run-gpu.bat.
-
-setup-rocm-windows.ps1  (AMD) / README-ROCM.txt / setup-rocm-wsl.sh
-    Builds the native-Windows ROCm env (.venv-rocm). setup-rocm-wsl.sh is the
-    alternative WSL2 (Ubuntu) path, and is untested. Full details: README-ROCM.txt.
-    Launch with run-gpu.bat. The CPU build is the default and needs none of this.
+setup-python312.ps1
+    Called by run.bat when no Python 3.12 is found. Installs a local copy in
+    .python312.
 
 
 ================================ HOW THINGS WORK ==============================
@@ -373,12 +373,12 @@ setup-rocm-windows.ps1  (AMD) / README-ROCM.txt / setup-rocm-wsl.sh
 
 6. WINDOWS CONSOLE + JAPANESE: printing Japanese to the terminal can throw
    UnicodeEncodeError (cp1252). That's a console artifact, NOT an OCR failure.
-   The run-*.bat files set PYTHONIOENCODING=utf-8; set it yourself when testing
+   run.bat sets PYTHONIOENCODING=utf-8; set it yourself when testing
    from a bare shell, or write results to a UTF-8 file.
 
 
-GPU NOTES (summary and full runbook in README-ROCM.txt)
------------------------------------------------------
+GPU NOTES
+---------
 THE DEFAULT PATH NO LONGER USES TORCH FOR ANYTHING. Both stages run on ONNX
 Runtime: the detector via server/onnx_detector.py, Baberu via
 server/baberu_ocr.py. On Windows a DX12 display driver is the whole requirement.
@@ -386,46 +386,39 @@ No CUDA toolkit, no ROCm wheels, no Adrenalin version floor. run.bat
 installs onnxruntime-directml, so the default install is also the recommended
 AMD one. /health reports which backend actually bound.
 
-torch still matters for ONE thing: the Manga OCR alternate is pure PyTorch, so
-it needs .venv-cuda (NVIDIA) or .venv-rocm (AMD) to use a GPU and otherwise runs
-on the CPU. That is what setup-cuda.bat / setup-rocm-windows.ps1 + run-gpu.bat
-are still for, and why FORCE_CPU / OCR_BATCH_SIZE / batched_ocr.py still exist.
+torch still runs two things: the Manga OCR alternate, which is pure PyTorch, and
+the detector in CPU mode. .venv has the CPU build of torch, so both run on the
+CPU. The CUDA and ROCm env installers (setup-cuda.bat, setup-rocm-windows.ps1,
+setup-rocm-wsl.sh, run-gpu.bat) were removed, since nothing in the default path
+used them. The ROCm rows below were measured with them.
 
 Measured on 27 real pages (309 line crops), Radeon RX 7900 XTX + i7-10700K:
     STAGE                                        ms/page
     detector, ONNX + DirectML                        129    <- default
     detector, torch + ROCm                           104
     detector, ONNX + ORT CPU                     ~22,300
-    detector, torch CPU (ROCm env / OpenBLAS)    ~31,800
-    Baberu, fp16 + CPU step loop (DirectML)          353    <- default
-    Baberu, fp16 all-DirectML                        556
-    Baberu, int4 all-DirectML (the old default)      577
+    detector, torch CPU (.venv, 3 pages)          ~1,200
+    Baberu, one line at a time, step on CPU          353
     Baberu, all-CPU                               ~2,200
     manga-ocr, whole page, ROCm GPU                  468
     ------------------------------------------------------
-    DEFAULT PATH END TO END, NO ROCm                 502
+    Baberu path end to end, one line at a time       502
     old default (manga-ocr + torch detector, ROCm)  ~572
-So the ROCm-free pipeline is now FASTER than the ROCm one it replaces, because
-the detector loses only ~25 ms/page while the recognizer gains far more than
-that. The two levers behind the recognizer number are in baberu_ocr.py: the fp16
-vision encoder (faster AND more accurate than int4 on DirectML) and running the
-decode step loop on the CPU, which costs 2.8 ms/token there against 8.1 ms on
-DirectML. That gap is NOT host-to-device transfer, though it looks like it:
-binding the KV cache to stay resident on the GPU with ORT IOBinding removes a
-measured 1.76 ms/token round trip and changes the time not at all (8.12 vs 8.06
-ms/token over the same 309 crops, output byte-identical). What is left is
-per-op dispatch for a batch-1 6-layer decoder, which only batching can amortise.
+The default now reads a whole page per DirectML call (server/baberu_ocr.py).
+Over 40 other pages (720 lines, more per page) that is 587 ms/page end to end,
+against 830 for one line at a time.
 
-Per-crop breakdown of the Baberu default, same corpus:
-    preprocess    1.3 ms    vision  5.7 ms    prefill  7.5 ms    step ~16 ms
-The step loop is still the majority. Real batching would amortise it, but all
-three ONNX graphs are exported with a hard batch of 1, so that needs a re-export
-from the published PyTorch checkpoint. See todo.md.
 
-Caveat on the CPU rows: they were measured in the ROCm env, whose torch does CPU
-math with OpenBLAS (~10-18x slower at these matmuls than the MKL CPU wheel), so
-both torch CPU numbers are pessimistic and a real .venv will beat them. The ONNX
-rows are unaffected, because ONNX Runtime uses its own MLAS kernels.
+CPU MODE (run-cpu.bat)
+----------------------
+Baberu and the torch detector both run on the CPU. Measured on an i7-10700K,
+3-gatsu no Lion pages, 4-14 lines each, while a GPU training job was running:
+2-6 s a page, 47 s for 8 pages.
+FLUSH-TO-ZERO. Creating an ONNX Runtime session turns off flush-to-zero for
+denormal floats on the calling thread. The torch detector then runs ~30x slower
+(1.2 s -> 33 s a page). load_baberu() in server/ocr_server.py turns it back on
+with torch.set_flush_denormal(True) after every Baberu load. Text and boxes are
+identical with and without it (137 lines over 8 pages).
 
 
 OCR-RESULT CACHE (panel "Cache:" dropdown)
@@ -481,7 +474,7 @@ Full attributions and license notes are in NOTICE and LICENSE. In short:
     MangaFire extension (github keiyoushi/extensions-source, MangaFire.kt and
     ImageInterceptor.kt), Apache-2.0.
   - Detection/OCR: mokuro (github kha-white/mokuro), manga-ocr
-    (github kha-white/manga-ocr), and optional Baberu OCR
+    (github kha-white/manga-ocr), and Baberu OCR
     (huggingface.co/genshiai-daichi/baberu-ocr). Detector weights:
     manga-image-translator (github zyddnys/manga-image-translator).
   - Yomitan: github yomidevs/yomitan (separate, unmodified extension).

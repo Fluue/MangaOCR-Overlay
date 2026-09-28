@@ -58,6 +58,8 @@ FORCE_CPU = os.environ.get("FORCE_CPU", "0") == "1"
 OCR_BATCH_SIZE = DEFAULT_OCR_BATCH_SIZE
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BABERU_MODEL_DIR = Path(os.environ.get("BABERU_MODEL_DIR", PROJECT_ROOT / ".models/baberu-ocr"))
+# optional local fine-tune in the same format (onnx/ + tokenizer/); offered as "baberu-ft" only if present
+BABERU_FT_DIR = Path(os.environ.get("BABERU_FT_DIR", PROJECT_ROOT / ".models/baberu-ft"))
 # fp16 is the default encoder: on DirectML it is BOTH more accurate than int4
 # (0.0867 vs 0.0893 nCER upstream) and faster (5.7 vs 7.3 ms/crop measured here),
 # because int4 dequantisation costs more than the wider weights save. The 173 MB
@@ -98,6 +100,7 @@ _text_detector: TextDetector | None = None
 _baberu_detector_force_cpu = False
 _detector_backend = "unloaded"
 _baberu_ocr: Any | None = None
+_baberu_ft_ocr: Any | None = None
 _baberu_install_lock = threading.Lock()
 _baberu_install: dict[str, Any] = {"status": "idle", "error": None, "runtime": None}
 
@@ -263,14 +266,23 @@ def desired_baberu_runtime() -> tuple[str, str]:
     return "onnxruntime==1.22.0", "CPUExecutionProvider"
 
 
-def baberu_available() -> tuple[bool, str | None]:
+def baberu_files_present(model_dir: Path) -> bool:
     required = (
-        BABERU_MODEL_DIR / "onnx" / BABERU_VISION_MODEL,
-        BABERU_MODEL_DIR / "onnx" / "decoder_prefill_int8.onnx",
-        BABERU_MODEL_DIR / "onnx" / "decoder_step_int8.onnx",
-        BABERU_MODEL_DIR / "tokenizer" / "vocab.json",
+        model_dir / "onnx" / BABERU_VISION_MODEL,
+        model_dir / "onnx" / "decoder_prefill_int8.onnx",
+        model_dir / "onnx" / "decoder_step_int8.onnx",
+        model_dir / "tokenizer" / "vocab.json",
     )
-    if any(not path.is_file() for path in required):
+    return all(path.is_file() for path in required)
+
+
+def baberu_ft_available() -> bool:
+    """A local fine-tune placed in BABERU_FT_DIR by hand (never downloaded)."""
+    return baberu_files_present(BABERU_FT_DIR) and installed_runtime_package() is not None
+
+
+def baberu_available() -> tuple[bool, str | None]:
+    if not baberu_files_present(BABERU_MODEL_DIR):
         return False, "Baberu OCR has not been downloaded yet."
     if installed_runtime_package() is None:
         return False, "Baberu's ONNX Runtime has not been installed yet."
@@ -308,6 +320,7 @@ def install_baberu() -> None:
         else:
             package, provider = install_baberu_runtime(package, provider)
         download_baberu_model()
+        prepare_baberu_batching()
         import onnxruntime as ort
 
         available_providers = ort.get_available_providers()
@@ -337,6 +350,21 @@ def download_baberu_model() -> None:
             "tokenizer/vocab.json",
         ],
     )
+
+
+def prepare_baberu_batching(model_dir: Path = BABERU_MODEL_DIR) -> None:
+    """Write batch-capable copies of Baberu's graphs next to the download, once (see baberu_batching.py)."""
+    import baberu_batching
+
+    onnx_dir = model_dir / "onnx"
+    if (os.environ.get("BABERU_BATCHED", "1") == "0" or baberu_batching.is_prepared(onnx_dir, BABERU_VISION_MODEL)
+            or baberu_batching.failed_before(onnx_dir, BABERU_VISION_MODEL)):
+        return
+    try:
+        logging.info("Preparing Baberu's batched graphs, once (a few seconds)...")
+        baberu_batching.prepare(onnx_dir, BABERU_VISION_MODEL)
+    except Exception:
+        logging.exception("Could not prepare Baberu's batched graphs; it will read one line at a time.")
 
 
 def install_baberu_runtime(package: str, provider: str) -> tuple[str, str]:
@@ -399,36 +427,59 @@ def install_baberu_endpoint() -> Any:
     return jsonify({"ok": True, **baberu_install_status()}), 202
 
 
+def load_baberu(model_dir: Path) -> Any:
+    from baberu_ocr import BaberuOnnxOcr
+
+    prepare_baberu_batching(model_dir)
+    logging.info("Loading Baberu OCR from %s...", model_dir)
+    try:
+        recognizer = BaberuOnnxOcr(model_dir, BABERU_VISION_MODEL, BABERU_PROVIDER)
+    except Exception as exc:
+        if BABERU_PROVIDER == "cpu":
+            raise
+        # a DX12 adapter can still refuse the session (old driver, no device)
+        logging.warning("Baberu could not start on the %s runtime (%s); using CPU.", BABERU_PROVIDER, exc)
+        recognizer = BaberuOnnxOcr(model_dir, BABERU_VISION_MODEL, "cpu")
+    logging.info("Baberu OCR ready (provider=%s, %s).", recognizer.providers[0],
+                 "batched" if recognizer.batched else "one line at a time")
+    # Creating an ONNX Runtime session turns off flush-to-zero for denormal floats on this
+    # thread, and the torch text detector then runs ~30x slower on the CPU (1 s -> 33 s a
+    # page). Turn it back on.
+    import torch
+    torch.set_flush_denormal(True)
+    return recognizer
+
+
 def get_baberu_ocr() -> Any:
     global _baberu_ocr
     available, reason = baberu_available()
     if not available:
         raise OcrBackendUnavailable(reason)
     if _baberu_ocr is None:
-        from baberu_ocr import BaberuOnnxOcr
-
-        logging.info("Loading Baberu OCR from %s...", BABERU_MODEL_DIR)
-        try:
-            _baberu_ocr = BaberuOnnxOcr(BABERU_MODEL_DIR, BABERU_VISION_MODEL, BABERU_PROVIDER)
-        except Exception as exc:
-            if BABERU_PROVIDER == "cpu":
-                raise
-            # a DX12 adapter can still refuse the session (old driver, no device)
-            logging.warning("Baberu could not start on the %s runtime (%s); using CPU.", BABERU_PROVIDER, exc)
-            _baberu_ocr = BaberuOnnxOcr(BABERU_MODEL_DIR, BABERU_VISION_MODEL, "cpu")
-        logging.info("Baberu OCR ready (provider=%s).", _baberu_ocr.providers[0])
+        _baberu_ocr = load_baberu(BABERU_MODEL_DIR)
     return _baberu_ocr
 
 
-def baberu_page_ocr(path: str) -> dict[str, Any]:
+def get_baberu_ft_ocr() -> Any:
+    global _baberu_ft_ocr
+    if not baberu_ft_available():
+        raise OcrBackendUnavailable(f"No fine-tuned Baberu in {BABERU_FT_DIR}.")
+    if _baberu_ft_ocr is None:
+        _baberu_ft_ocr = load_baberu(BABERU_FT_DIR)
+    return _baberu_ft_ocr
+
+
+def baberu_page_ocr(path: str, get_recognizer: Any = get_baberu_ocr) -> dict[str, Any]:
     """Reuse mokuro detection, then recognize each detected text block with Baberu."""
     image = imread(path)
     if image is None:
         raise InvalidImage()
     height, width, *_ = image.shape
     detected_blocks = detect_baberu_blocks(image)
-    recognizer = get_baberu_ocr()
+    recognizer = get_recognizer()
     blocks: list[dict[str, Any]] = []
+    # every line crop on the page, read together below: (block index, line index, crop)
+    crops: list[tuple[int, int, Image.Image]] = []
     for block in detected_blocks:
         detected_lines = block.lines_array()
         if len(detected_lines) == 0:
@@ -441,36 +492,33 @@ def baberu_page_ocr(path: str) -> dict[str, Any]:
 
         # baberu returns one continuous string per block, so recognize the
         # detector's line regions separately to keep their boundaries
-        lines: list[str] = [""] * len(detected_lines)
         if len(detected_lines) > 1:
+            regions = []
             for line_index in range(len(detected_lines)):
                 crop = block.get_transformed_region(image, line_index, 64)
                 if block.vertical:
                     crop = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
-                if crop.size == 0:
-                    continue
-                if crop.ndim == 3 and crop.shape[2] == 3:
-                    crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
-                text = recognizer(Image.fromarray(crop)).strip()
-                if text:
-                    lines[line_index] = text
+                regions.append((line_index, crop))
         else:
-            crop = image[y1:y2, x1:x2]
+            regions = [(0, image[y1:y2, x1:x2])]
+        for line_index, crop in regions:
             if crop.size == 0:
                 continue
             if crop.ndim == 3 and crop.shape[2] == 3:
                 crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
-            text = recognizer(Image.fromarray(crop)).strip()
-            if text:
-                lines[0] = text
+            crops.append((len(blocks), line_index, Image.fromarray(crop)))
 
         blocks.append({
             "box": [x1, y1, x2, y2],
             "vertical": bool(block.vertical),
             "font_size": block.font_size,
-            "lines": lines,
+            "lines": [""] * len(detected_lines),
             "lines_coords": [line.tolist() for line in detected_lines],
         })
+
+    texts = recognizer.read_lines([crop for _, _, crop in crops])
+    for (block_index, line_index, _), text in zip(crops, texts):
+        blocks[block_index]["lines"][line_index] = text.strip()
     return {"img_width": width, "img_height": height, "blocks": blocks}
 
 
@@ -677,6 +725,8 @@ def ocr_image_bytes(raw: bytes, model: str) -> dict[str, Any]:
         runner = lambda path: get_page_ocr()(path)
     elif model == "baberu-ocr":
         runner = baberu_page_ocr
+    elif model == "baberu-ft":
+        runner = lambda path: baberu_page_ocr(path, get_baberu_ft_ocr)
     else:
         raise ValueError(f"Unknown OCR model: {model}")
 
@@ -732,6 +782,9 @@ def health() -> Any:
                 "provider": BABERU_PROVIDER,          # what BABERU_PROVIDER asked for
                 "active_provider": baberu_provider_label(),  # what it actually runs on
             },
+            # only listed when a local fine-tune is present, so clients show it only then
+            **({"baberu-ft": {"available": True, "label": "Baberu OCR (fine-tune)", "model_dir": str(BABERU_FT_DIR)}}
+               if baberu_ft_available() else {}),
         },
     })
 
@@ -753,11 +806,13 @@ def ocr() -> Any:
         return jsonify({"ok": False, "error": "Missing multipart file field: image (or form field image_url)"}), 400
 
     # Baberu is the default: better than manga-ocr on every Manga109-v2026 metric,
-    # and with the fp16 encoder + CPU step loop it is faster too. A client that
+    # and reading a page's lines in one batch it is faster too. A client that
     # wants the old recognizer has to ask for it by name.
     model = request.form.get("model", DEFAULT_MODEL)
-    if model not in {"manga-ocr", "baberu-ocr"}:
+    if model not in {"manga-ocr", "baberu-ocr", "baberu-ft"}:
         return jsonify({"ok": False, "error": f"Unknown OCR model: {model}"}), 400
+    if model == "baberu-ft" and not baberu_ft_available():
+        return jsonify({"ok": False, "error": f"No fine-tuned Baberu in {BABERU_FT_DIR}."}), 503
     if model == "baberu-ocr":
         available, reason = baberu_available()
         if not available:

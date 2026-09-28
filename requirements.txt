@@ -9,3 +9,7 @@ manga-ocr==0.1.12
 mokuro==0.2.4
 # Windows ROCm torch lacks torch.distributed.tensor required by transformers 5.14+
 transformers==5.12.1
+# rewrites Baberu's batch-1 ONNX graphs into batch-capable copies, once (server/baberu_batching.py)
+onnx==1.23.0
+# ml_dtypes 0.6 (pulled in by onnx) needs numpy 2; manga-ocr needs numpy<2
+ml_dtypes==0.5.4

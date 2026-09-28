@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MangaOCR
 // @namespace    local.manga-ocr
-// @version      2.8.3
+// @version      2.9.0
 // @description  Auto OCRs manga images through a local Python server and injects selectable Japanese text overlays for Yomitan. Draggable/minimizable panel + optional OCR-result cache + background read-ahead preloading.
 // @match        *://*/*
 // @grant        GM_addStyle
@@ -496,6 +496,11 @@
         selector.disabled = true;
         try {
             const health = await serverJson(HEALTH_URL);
+            if (wanted === "baberu-ft") {
+                if (health.models?.[wanted]?.available) activateOcrModel(wanted, selector);
+                else { selector.value = previous; setStatus("This server has no fine-tuned Baberu."); }
+                return;
+            }
             if (health.models?.["baberu-ocr"]?.available) {
                 activateOcrModel(wanted, selector);
                 return;
@@ -514,6 +519,19 @@
             setStatus(`Baberu unavailable: ${error.message}`);
         } finally {
             selector.disabled = false;
+        }
+    }
+
+    // a fine-tune placed by hand in the server's .models/baberu-ft is offered only when the server has one
+    async function offerLocalModels(selector) {
+        let health;
+        try { health = await serverJson(HEALTH_URL); } catch { return; }
+        const ft = health.models?.["baberu-ft"];
+        if (ft?.available) {
+            if (!selector.querySelector('option[value="baberu-ft"]')) selector.add(new Option(ft.label || "Baberu OCR (fine-tune)", "baberu-ft"));
+            selector.value = STATE.settings.ocrModel;
+        } else if (STATE.settings.ocrModel === "baberu-ft") {
+            activateOcrModel("baberu-ocr", selector);
         }
     }
 
@@ -790,6 +808,7 @@
         });
 
         ocrModel.addEventListener("change", () => { void chooseOcrModel(ocrModel); });
+        void offerLocalModels(ocrModel);
 
         preload.addEventListener("change", () => {
             const n = Math.max(0, Math.min(20, parseInt(preload.value, 10) || 0));
