@@ -29,9 +29,8 @@ Default: double-click run.bat. On the first launch it creates .venv with Python 
       and installs requirements.txt plus onnxruntime-directml; then, and on every
       later launch, it starts the server. That is the whole install.
 CPU only: double-click run-cpu.bat. Same setup and server, with the GPU left alone.
-The OCR model weights (comic-text-detector ~ a few hundred MB + the manga-ocr
-model) download automatically the FIRST time the server starts. Wait for the log
-line "BatchedMangaPageOcr ready".
+The detector and Baberu weights (a few hundred MB) download automatically the
+FIRST time the server starts. The userscripts wait and retry until they are ready.
 
 You may move the release folder, but Python virtual environments record the
 absolute path of the interpreter they were built from. run.bat runs .venv's
@@ -59,10 +58,10 @@ as well, where manga-ocr is Japanese-only:
 
 PaddleOCR-VL leads two of those columns, so it was measured head to head on 62
 of these line crops. On manga speech bubbles it lost: of the 20 crops where the
-two genuinely disagreed, Baberu was right on 17. PaddleOCR-VL drops small kana,
+two disagreed, Baberu was right on 17. PaddleOCR-VL drops small kana,
 dakuten and long-vowel marks. Those are lexical errors, so Yomitan gets nothing
-from the words it produces. It does win on dense prose such as an afterword page,
-where Baberu collapses outright, though that was 3% of the crops. It is also 8x
+from the words it produces. PaddleOCR-VL reads dense prose better (an afterword
+page, where Baberu fails); that was 3% of the crops. It is also 8x
 the size and has no ONNX export, so adopting it would restore the torch/ROCm
 dependency this release removed.
 
@@ -102,18 +101,16 @@ server/ocr_server.py
     (ca_issuer_url, a hand-rolled 10-byte OID scan, because "cryptography" is
     not a dependency), download the intermediate, and append it to certifi's
     roots. Hostname, expiry and signature checks all still apply to the retry.
-    What is conceded is that the intermediate arrives over plain HTTP, exactly as
-    it does for a browser, and is trusted on that basis.
-    Downloads are capped at 64 MB and http(s) only. The endpoint will fetch any
-    URL it is given, which is fine for a server bound to 127.0.0.1 but is the
-    reason it should stay bound there.
+    The intermediate arrives over plain HTTP, as it does for a browser, and is
+    trusted on that basis.
+    Downloads are capped at 64 MB and http(s) only. The endpoint fetches any URL
+    it is given, so keep the server bound to 127.0.0.1.
 
     UNDECODABLE UPLOADS: mokuro reads pages with cv2.imread, which returns None
-    for formats Pillow handles fine, animated GIF above all. A loading spinner
-    reaching /ocr therefore used to raise InvalidImage and answer HTTP 500. Now
-    the first InvalidImage re-encodes the file through Pillow (flatten_for_opencv:
-    first frame, RGB, PNG) and retries once, and only a file NO decoder can read
-    is refused, as HTTP 415 with a plain message instead of a 500 traceback. The
+    for formats Pillow handles fine, animated GIF above all. The first
+    InvalidImage re-encodes the file through Pillow (flatten_for_opencv: first
+    frame, RGB, PNG) and retries once. A file NO decoder can read is refused with
+    HTTP 415 and a plain message. The
     userscript's chrome filter should keep spinners away from here in the first
     place; this is the backstop for whatever it misses.
     Coordinates are in the *source image's* pixel space; x,y = top-left of the
@@ -136,16 +133,13 @@ server/baberu_ocr.py
     Local ONNX recognizer for the Baberu model (the default). The first-use installer
     downloads it to .models/baberu-ocr and picks a runtime: CUDA on NVIDIA,
     DirectML on Windows, CPU otherwise.
-    ROCm IS NEVER USED BY BABERU ON WINDOWS. DirectML is a separate DX12 stack,
-    and it needs only a DX12 driver, with no ROCm wheels and no Adrenalin version
-    floor. Runtime selection used to ask torch what hardware it saw, which meant
-    an AMD card was invisible unless you had built the ROCm env; the ROCm install
-    was acting purely as a GPU detector for a path that does not use it. Now,
-    when torch reports no GPU, desired_baberu_runtime() falls back to
-    dx12_gpu_adapter() (server/ocr_server.py), which reads the display adapter
-    straight out of the registry and still picks DirectML. So Baberu runs on the
-    GPU in the plain CPU env (.venv) too. If the session then fails to bind (no
-    DX12 device, ancient driver) the server logs it and falls back to CPU.
+    ROCm IS NEVER USED BY BABERU ON WINDOWS. DirectML is a separate DX12 stack
+    and needs only a DX12 driver. When torch reports no GPU,
+    desired_baberu_runtime() falls back to dx12_gpu_adapter()
+    (server/ocr_server.py), which reads the display adapter from the registry and
+    picks DirectML. So Baberu runs on the GPU from .venv, whose torch is the CPU
+    build. If the session fails to bind (no DX12 device, old driver) the server
+    logs it and falls back to CPU.
     BABERU READS A WHOLE PAGE PER GPU CALL. The published graphs are batch-1, and
     one crop (one token) at a time an accelerator loses to its own dispatch
     overhead, which is why the decode step used to run on the CPU. At first load
@@ -162,18 +156,18 @@ server/baberu_ocr.py
     page's lines are padded up to it: with the batch left free, a session that has
     run one batch size is several times slower at the next (36 ms a step at 16
     lines), while pinned it runs 16 or 64 lines in 6-8 ms. Padding is nearly free.
-    Measured on an RX 7900 XTX over 40 .debug pages (720 lines):
+    Measured on an RX 7900 XTX over 40 manga pages (720 lines):
         one line at a time, step on CPU    830 ms/page, 8.6 cores busy
         batched, all on DirectML           587 ms/page, 4.0 cores busy
     Baberu itself: 32 -> 19 ms/line for a 17-line page, 11 ms/line at 64, and
     one CPU core instead of eight. Accuracy is unchanged: on 3000 dataset lines
     whose label NDLOCR-Lite confirms independently, batched 2696 exact / 362
-    char errors against 2695 / 374 for the shipped int8 path; Hakumei ground truth
-    292/26 against 293/25. It is not bit-identical to the int8 path (694 of those
-    720 page lines identical; most differences are hallucinated noise that
-    both variants misread). Without the onnx package, or with BABERU_BATCHED=0,
-    the server reads one line at a time as before, with the decode step on the
-    CPU (BABERU_STEP_PROVIDER=gpu moves it to the accelerator).
+    char errors against 2695 / 374 for the shipped int8 path. It is not
+    bit-identical to the int8 path (694 of those 720 page lines identical; most
+    differences are hallucinated noise that both variants misread). Without the
+    onnx package, or with BABERU_BATCHED=0, the server reads one line at a time
+    as before, with the decode step on the CPU (BABERU_STEP_PROVIDER=gpu moves it
+    to the accelerator).
     THE DEFAULT VISION ENCODER IS fp16. On DirectML it is both more accurate
     (0.0867 vs 0.0893 nCER upstream) and faster (5.70 vs 7.29 ms/crop measured
     here), because int4 dequantisation costs more than the narrower weights save.
@@ -201,16 +195,15 @@ server/onnx_detector.py
         ORT   CPU                         ~22,300 ms/page
         ORT   DirectML                        129 ms/page   110/110 blocks, IoU>0.7
     The torch detector on ROCm is ~104 ms/page, so DirectML costs ~25 ms/page and
-    removes the ROCm dependency outright. The blocks are identical because this is
-    the same graph. ORT's CPU provider is deliberately unused, since it loses to a
+    needs no ROCm. The blocks are identical because this is the same graph. ORT's CPU provider is deliberately unused, since it loses to a
     proper MKL torch build, so a machine with no GPU stays on the torch detector.
     DETECTOR_BACKEND=torch forces the old path; =onnx makes its absence an error.
 
 server/batched_ocr.py
     BatchedMangaPageOcr, a subclass of mokuro's MangaPageOcr that server/ocr_server.py
     uses instead of the stock class. Keeps mokuro's detector + line-splitting
-    EXACTLY, but OCRs a page's line crops in batched manga-ocr generate() calls
-    instead of one-at-a-time. Stock mokuro runs batch-size-1
+    EXACTLY and OCRs a page's line crops in batched manga-ocr generate() calls.
+    Stock mokuro runs batch-size-1
     sequential decodes (dozens of tiny calls per page) which starve any backend;
     batching is ~2x faster on the OCR step (~1.35x end-to-end on CPU; detector
     time is unchanged) and produces byte-identical output. Device is auto-picked
@@ -238,12 +231,10 @@ MangaOCR.user.js
     size alone passes it; its footer logo is 300x51, so the drawn size alone would
     pass that. The drawn-size test also has to close a hole in findHostElement:
     that function lets an image too small to host an overlay borrow a big
-    ANCESTOR's box, which is exactly how a 30px spinner ended up looking like a
-    page worth reading.
-    EVERY AXIS IS JUDGED ALONE, and a zero means "not measured yet" rather than
-    a genuinely small value.
-    This is the difference between the two things a first scan sees: <img
-    width=30> whose GIF has not loaded measures 30x0 (chrome - the 30 is real),
+    ANCESTOR's box, which is how a 30px spinner was sent to OCR as a page.
+    EVERY AXIS IS JUDGED ALONE, and a zero means "not measured yet".
+    This separates the two things a first scan sees: <img width=30> whose GIF has
+    not loaded measures 30x0 (chrome; the 30 is real),
     while a page image with no width/height attribute measures 0x0 (unknown, and
     the only case allowed on to the ancestor fallback). Testing width and height
     together instead sent rawlazy's spinner, summary art and footer logo to the
@@ -253,12 +244,11 @@ MangaOCR.user.js
     IMAGE LOAD EVENTS RESCAN. A reader that appends <img>s carrying no width or
     height has no layout at all until they load: the pages measure 0x0 and their
     container has no height, so the first scan finds nothing to OCR (verified in
-    headless Chrome against rawlazy's markup - 4 chrome images skipped, 4 page
+    headless Chrome against rawlazy's markup: 4 chrome images skipped, 4 page
     images "no visible host container"). "load" does not bubble, and an image
     finishing is not a DOM mutation, so the MutationObserver never sees it.
     activate() therefore also listens for "load" in the CAPTURE phase. Without it
-    the page waits for an accidental rescan - which is what "it starts working
-    again if I scroll to another page" was describing.
+    the page waits for an unrelated rescan, such as scrolling to another page.
 
 MangaFireOCR.user.js
     The mangafire.to-specific userscript. mangafire needs special handling
@@ -343,9 +333,8 @@ setup-python312.ps1
           xSrc = pieceW * (x==xMax ? x : (xMax - x + offset) % xMax)
           ySrc = pieceH * (y==yMax ? y : (yMax - y + offset) % yMax)
       Edge tiles are not shuffled. NOTE: some volumes ship offset=0 (NOT
-      scrambled). "It's not scrambled" does not mean the descrambler is broken.
-      It means there was nothing to descramble. Keep the descramble code; other
-      volumes DO use offset>0. This algorithm is derived from the open-source
+      scrambled), so an unscrambled image there is expected. Keep the descramble
+      code; other volumes DO use offset>0. This algorithm is derived from the open-source
       Tachiyomi/Mihon MangaFire extension (see REFERENCE / NOTICE).
 
    c) The site blocks F12/devtools (infinite reload). This only stops manual
@@ -364,7 +353,7 @@ setup-python312.ps1
 4. The /ocr response contract is shared by BOTH userscripts. If you change the
    JSON shape in server/ocr_server.py, update both userscripts' overlay parsers.
 
-5. SERVER RESTARTS. An image that fails is marked "error" so a genuinely broken
+5. SERVER RESTARTS. An image that fails is marked "error" so a broken
    image is not retried on every scroll and mutation. The two userscripts tell a
    broken image apart from a missing server: a connection failure instead starts
    a /health poll every 4s, and the moment the server answers, every failed image
@@ -372,14 +361,15 @@ setup-python312.ps1
    therefore works without reloading the tab.
 
 6. WINDOWS CONSOLE + JAPANESE: printing Japanese to the terminal can throw
-   UnicodeEncodeError (cp1252). That's a console artifact, NOT an OCR failure.
+   UnicodeEncodeError (cp1252). It is a console encoding error and does not
+   affect OCR.
    run.bat sets PYTHONIOENCODING=utf-8; set it yourself when testing
    from a bare shell, or write results to a UTF-8 file.
 
 
 GPU NOTES
 ---------
-THE DEFAULT PATH NO LONGER USES TORCH FOR ANYTHING. Both stages run on ONNX
+THE DEFAULT PATH DOES NOT USE TORCH. Both stages run on ONNX
 Runtime: the detector via server/onnx_detector.py, Baberu via
 server/baberu_ocr.py. On Windows a DX12 display driver is the whole requirement.
 No CUDA toolkit, no ROCm wheels, no Adrenalin version floor. run.bat
@@ -448,11 +438,9 @@ The server returns boxes in source-image pixels (ocr_width x ocr_height). The
 userscript figures out where the image is actually drawn on screen (letterboxed
 inside the image element via displayRectFor) and scales boxes by
 displayWidth/ocr_width. font_size from the server is in image pixels and is
-scaled the same way, so revealed text now follows the detector's measured size
-rather than a coarse box-width estimate. Vertical text uses CSS writing-mode:
+scaled the same way, so revealed text follows the detector's measured size. Vertical text uses CSS writing-mode:
 vertical-rl so "\n" between lines becomes columns. The detector returns block
-geometry rather than character-level outlines, so exact per-glyph placement is not
-available.
+geometry only, so per-glyph placement is not available.
 
 Overlapping boxes: the detector sometimes returns a small block inside a bigger
 one (a tiny aside inside a wide bubble). The boxes are plain absolutely
@@ -464,7 +452,7 @@ never be read or sent to Yomitan.
 
 RESPONSIBLE USE
 ---------------
-This is a personal reading aid. Respect website's terms and copyright.
+This is a personal reading aid. Respect each website's terms and copyright.
 
 
 REFERENCE / CREDITS

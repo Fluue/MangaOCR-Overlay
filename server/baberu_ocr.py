@@ -6,6 +6,7 @@ import os
 import unicodedata
 from pathlib import Path
 
+import cv2
 import numpy as np
 import onnxruntime as ort
 from PIL import Image
@@ -34,15 +35,31 @@ def _split(image: Image.Image) -> list[Image.Image]:
     # the model does not misread it, it hallucinates a fluent replacement
     # sentence. Cutting it into pieces the square can hold takes that page from
     # 0.641 CER to 0.051. Ordinary bubbles top out near 9:1 and are untouched.
+    # Each cut moves to the emptiest spot near its even position, so it falls
+    # between two characters instead of through one.
     long_side, short_side = max(image.size), min(image.size)
     count = -(-int(long_side / short_side) // _MAX_ASPECT)
     if count < 2:
         return [image]
-    step = long_side / count
-    bounds = [(int(i * step), int(min(long_side, (i + 1) * step))) for i in range(count)]
-    if image.height >= image.width:
-        return [image.crop((0, top, image.width, bottom)) for top, bottom in bounds]
-    return [image.crop((left, 0, right, image.height)) for left, right in bounds]
+    gray = np.asarray(image.convert("L"))
+    _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if (ink > 0).mean() > 0.5:
+        ink = 255 - ink
+    vertical = image.height >= image.width
+    profile = (ink > 0).sum(axis=1 if vertical else 0).astype(np.float32)
+    profile = np.convolve(profile, np.ones(3) / 3, mode="same")
+    step, window = long_side / count, int(0.6 * short_side)
+    cuts = [0]
+    for i in range(1, count):
+        target = int(i * step)
+        low, high = max(cuts[-1] + 1, target - window), min(long_side - 1, target + window)
+        segment = profile[low:high + 1]
+        emptiest = np.flatnonzero(segment == segment.min()) + low
+        cuts.append(int(emptiest[np.argmin(abs(emptiest - target))]))
+    cuts.append(long_side)
+    if vertical:
+        return [image.crop((0, top, image.width, bottom)) for top, bottom in zip(cuts, cuts[1:])]
+    return [image.crop((left, 0, right, image.height)) for left, right in zip(cuts, cuts[1:])]
 
 
 class _Vocab:

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MangaFire OCR
 // @namespace    local.mangafire-ocr
-// @version      2.2.0
+// @version      2.3.0
 // @description  Descrambles mangafire.to page images and OCRs them through the local Python server so Yomitan can read the Japanese text. Works around the site's blocked devtools and scrambled images. Draggable/minimizable panel + optional OCR-result cache.
 // @match        *://mangafire.to/*
 // @match        *://*.mangafire.to/*
@@ -51,6 +51,7 @@
         panelCollapsed: false,
         cacheMode: "session",
         ocrModel: "baberu-ocr",
+        detector: "ctd",  // page cropper: "ctd" (public comic-text-detector) or "db" (DB line detector, only if the server has it)
     };
 
     const CACHE_KEY = "mf_ocr_cache";
@@ -386,6 +387,7 @@
         const form = new FormData();
         form.append("image", blob, "page.jpg");
         form.append("model", model);
+        if (activeDetector() === "db") form.append("detector", "db");
         // temporary server-side capture for diagnosing the reader
         form.append("debug_capture", "mangafire");
         if (debugSource) form.append("debug_source", debugSource);
@@ -740,20 +742,66 @@
 
 
     function loadSettings() {
-        try { return { ...DEFAULT_SETTINGS, ...JSON.parse(GM_getValue("mf_ocr_settings", "{}")) }; }
+        try {
+            const settings = { ...DEFAULT_SETTINGS, ...JSON.parse(GM_getValue("mf_ocr_settings", "{}")) };
+            if (settings.ocrModel === "na2") settings.ocrModel = "na";  // the model's old, versioned name
+            if (settings.detector === "ours") settings.detector = "db";  // the cropper's old name
+            return settings;
+        }
         catch { return { ...DEFAULT_SETTINGS }; }
     }
     function saveSettings() { GM_setValue("mf_ocr_settings", JSON.stringify(STATE.settings)); }
 
+    // The DB page cropper is only on the developer's server (.models/cropper). Whether this server has it is asked
+    // once, from the first /health reply the page gets; nobody else has it, so it is never polled for after that.
+    // null = not known yet: a saved "db" is used until the server says it has none.
+    let cropperAvailable = null;
+
+    function activeDetector() {
+        return STATE.settings.detector === "db" && cropperAvailable !== false ? "db" : "ctd";
+    }
+
     function cacheKeyForUrl(src) {
-        return src && !src.startsWith("data:") ? `${CACHE_VERSION}:${STATE.settings.ocrModel}:${stripHash(src)}` : null;
+        const det = activeDetector() === "db" ? "@db" : "";
+        return src && !src.startsWith("data:") ? `${CACHE_VERSION}:${STATE.settings.ocrModel}${det}:${stripHash(src)}` : null;
     }
 
     function modelForCacheKey(key) {
         const prefix = `${CACHE_VERSION}:`;
         if (!key || !key.startsWith(prefix)) return STATE.settings.ocrModel;
         const modelEnd = key.indexOf(":", prefix.length);
-        return modelEnd >= 0 ? key.slice(prefix.length, modelEnd) : STATE.settings.ocrModel;
+        return modelEnd >= 0 ? key.slice(prefix.length, modelEnd).split("@")[0] : STATE.settings.ocrModel;
+    }
+
+    function showCropperChoice() {
+        const group = document.querySelector("#mf-ocr-cropper");
+        if (!group) return;
+        group.hidden = !cropperAvailable;
+        for (const button of group.querySelectorAll("button[data-detector]")) {
+            button.setAttribute("aria-pressed", String(button.dataset.detector === activeDetector()));
+        }
+    }
+
+    function noteCropperAvailability(health) {
+        if (cropperAvailable !== null) return;
+        cropperAvailable = Boolean(health.detectors?.db?.available);
+        if (!cropperAvailable && STATE.settings.detector === "db") {
+            STATE.settings.detector = "ctd";
+            saveSettings();
+            resetProcessed();
+            scheduleScan();
+        }
+        showCropperChoice();
+    }
+
+    function chooseDetector(detector) {
+        if (!cropperAvailable || detector === activeDetector()) return;
+        STATE.settings.detector = detector;
+        saveSettings();
+        showCropperChoice();
+        resetProcessed();
+        setStatus(detector === "db" ? "Cropper: DB." : "Cropper: public (comic-text-detector).");
+        scheduleScan();
     }
 
     function serverJson(url, method = "GET") {
@@ -816,9 +864,9 @@
         selector.disabled = true;
         try {
             const health = await serverJson(HEALTH_URL);
-            if (wanted === "baberu-ft") {
+            if (LOCAL_MODELS.includes(wanted)) {
                 if (health.models?.[wanted]?.available) activateOcrModel(wanted, selector);
-                else { selector.value = previous; setStatus("This server has no fine-tuned Baberu."); }
+                else { selector.value = previous; setStatus(`This server has no ${wanted} model.`); }
                 return;
             }
             if (health.models?.["baberu-ocr"]?.available) {
@@ -842,17 +890,44 @@
         }
     }
 
-    // a fine-tune placed by hand in the server's .models/baberu-ft is offered only when the server has one
+    // models placed by hand in the server's .models/ are offered only when the server has them
+    const LOCAL_MODELS = ["baberu-ft", "na", "latest-mid", "latest-small"];
+
+    let offerLocalModelsBusy = false;
+
     async function offerLocalModels(selector) {
-        let health;
-        try { health = await serverJson(HEALTH_URL); } catch { return; }
-        const ft = health.models?.["baberu-ft"];
-        if (ft?.available) {
-            if (!selector.querySelector('option[value="baberu-ft"]')) selector.add(new Option(ft.label || "Baberu OCR (fine-tune)", "baberu-ft"));
-            selector.value = STATE.settings.ocrModel;
-        } else if (STATE.settings.ocrModel === "baberu-ft") {
-            activateOcrModel("baberu-ocr", selector);
+        if (offerLocalModelsBusy) return;
+        offerLocalModelsBusy = true;
+        try {
+            let health;
+            try { health = await serverJson(HEALTH_URL); } catch { return; }  // server down: leave the menu as it is
+            noteCropperAvailability(health);  // acts on the first reply only
+            for (const name of LOCAL_MODELS) {
+                const info = health.models?.[name];
+                const option = selector.querySelector(`option[value="${name}"]`);
+                if (info?.available) {
+                    if (!option) selector.add(new Option(info.label || name, name));
+                } else {
+                    if (STATE.settings.ocrModel === name) activateOcrModel("baberu-ocr", selector);
+                    option?.remove();
+                }
+            }
+            if (selector.value !== STATE.settings.ocrModel && selector.querySelector(`option[value="${STATE.settings.ocrModel}"]`)) {
+                selector.value = STATE.settings.ocrModel;
+            }
+        } finally {
+            offerLocalModelsBusy = false;
         }
+    }
+
+    // the server can start after the page or restart under it: keep the menu in step with what it has now
+    function keepLocalModelsCurrent(selector) {
+        const tick = () => {
+            if (document.hidden || !selector.isConnected || selector.disabled) return;
+            void offerLocalModels(selector);
+        };
+        setInterval(tick, 5000);
+        document.addEventListener("visibilitychange", tick);
     }
 
     function cacheKeyFor(el) {
@@ -1025,6 +1100,14 @@
             #mf-ocr-panel .mf-toggle-row{justify-content:space-between;border:0;border-radius:6px;background:transparent;padding:5px 4px;cursor:pointer;transition:background .15s ease;}
             #mf-ocr-panel .mf-toggle-row:hover{background:rgba(63,70,82,.48);}
             #mf-ocr-panel .mf-preload-row{display:flex;align-items:center;gap:6px;margin-top:7px;color:#d4d4d8;font-size:12px;}
+            #mf-ocr-panel .mf-preload-line{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px;}
+            #mf-ocr-panel .mf-preload-line .mf-preload-row{margin-top:0;}
+            #mf-ocr-panel .mf-cropper{display:inline-flex;gap:3px;}
+            #mf-ocr-panel .mf-cropper[hidden]{display:none;}
+            #mf-ocr-panel .mf-cropper button{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border-radius:6px;background:#343941;border-color:#4b5360;color:#a1a1aa;}
+            #mf-ocr-panel .mf-cropper button:hover{color:#fff;}
+            #mf-ocr-panel .mf-cropper button[aria-pressed="true"]{background:#385dca;border-color:#5476dc;color:#fff;}
+            #mf-ocr-panel .mf-cropper svg{width:14px;height:14px;pointer-events:none;}
             #mf-ocr-panel .mf-actions{display:grid;grid-template-columns:1fr 1fr;gap:7px;}
             #mf-ocr-panel .mf-ocr-run-row{display:grid;grid-template-columns:2fr 1fr;gap:7px;}
             #mf-ocr-panel .mf-ocr-model-select{gap:4px;white-space:nowrap;font-size:11px;}
@@ -1065,7 +1148,13 @@
                     <label class="mf-toggle-row" style="margin-top:4px"><span>Show text-box outlines</span><input id="mf-ocr-outlines" type="checkbox"></label>
                     <label class="mf-toggle-row" style="margin-top:4px" title="mangafire encodes the language in the URL."><span>Only Japanese chapters</span><input id="mf-ocr-jaonly" type="checkbox"></label>
                     <div class="mf-grid" style="margin-top:7px"><label><span class="mf-field-label">Text orientation</span><select id="mf-ocr-orientation"><option value="vertical">Vertical text</option><option value="horizontal">Horizontal text</option></select></label><label><span class="mf-field-label">OCR result cache</span><select id="mf-ocr-cache"><option value="off">Disabled</option><option value="session">Session only</option><option value="persistent">Persistent</option></select></label></div>
-                    <label class="mf-preload-row">Preload next <input id="mf-ocr-preload" type="number" min="0" max="20" step="1"> pages</label>
+                    <div class="mf-preload-line">
+                        <label class="mf-preload-row">Preload next <input id="mf-ocr-preload" type="number" min="0" max="20" step="1"> pages</label>
+                        <span id="mf-ocr-cropper" class="mf-cropper" role="group" aria-label="Page cropper" hidden>
+                            <button type="button" data-detector="ctd" title="Cropper: public (comic-text-detector)" aria-label="Public cropper"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.2"/><path d="M1.8 8h12.4M8 1.8c2.1 2.2 2.1 10.2 0 12.4M8 1.8c-2.1 2.2-2.1 10.2 0 12.4"/></svg></button>
+                            <button type="button" data-detector="db" title="Cropper: DB (line detector)" aria-label="DB cropper"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 1.5v10h10M1.5 4.5h10v10"/></svg></button>
+                        </span>
+                    </div>
                 </section>
                 <section class="mf-section mf-ocr-run-row"><button id="mf-ocr-run">OCR visible page(s) now</button><label class="mf-ocr-model-select">Model:<select id="mf-ocr-model"><option value="baberu-ocr">Baberu OCR</option><option value="manga-ocr">Manga OCR</option></select></label></section>
                 <section class="mf-section mf-actions"><div><h2 class="mf-section-title">Overlays</h2><button id="mf-ocr-toggle" class="secondary">Hide/show overlays</button><button id="mf-ocr-clear" class="secondary">Clear overlays</button></div><div><h2 class="mf-section-title">Support &amp; cache</h2><button id="mf-ocr-test" class="secondary">Test server</button><button id="mf-ocr-clear-cache" class="danger">Clear OCR cache</button></div></section>
@@ -1109,7 +1198,13 @@
         orient.onchange = () => { STATE.settings.orientation = orient.value; saveSettings(); resetProcessed(); scheduleScan(); };
         cache.onchange = () => { STATE.settings.cacheMode = cache.value; saveSettings(); setStatus(`Cache: ${cache.value}.`); };
         ocrModel.onchange = () => { void chooseOcrModel(ocrModel); };
+        panel.querySelector("#mf-ocr-cropper").addEventListener("click", (event) => {
+            const button = event.target.closest("button[data-detector]");
+            if (button) chooseDetector(button.dataset.detector);
+        });
+        showCropperChoice();
         void offerLocalModels(ocrModel);
+        keepLocalModelsCurrent(ocrModel);
         preload.onchange = () => {
             const n = Math.max(0, Math.min(20, parseInt(preload.value, 10) || 0));
             STATE.settings.preloadCount = n; preload.value = n; saveSettings();
